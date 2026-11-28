@@ -155,45 +155,6 @@ python scripts/build_collision.py --config configs/pond.json --mode voxel   # vo
   `--min-h 0.4` only points above this height become 3D structure.
 - Green in `map.png` = drivable. Buildings, trees and parked cars are detected as obstacles.
 
-## 2b. Correct the drivable area by hand (optional)
-
-Where a UGV may drive is decided automatically: the semantic grid (ground / obstacle / roof / no data), a slope limit, and the
-robot's footprint. That is right for buildings, trees and steep ground, but it can cut an area off behind one narrow passage
-(a few stray obstacle or slope cells), keep objects that were only there on the survey day, and it knows nothing about where
-an experiment should not go. `edit_drivable.py` lays hand-drawn polygons over the automatic result.
-
-```bash
-conda activate umasstwin
-python scripts/edit_drivable.py --config configs/pond.json
-```
-
-| Input | Action |
-|---|---|
-| `A` / `B` | start an **allow** polygon (cells inside become drivable) / a **block** polygon (cells inside are forbidden) |
-| left click | add a corner; right click / `Backspace` removes the last one |
-| `Enter` | finish the polygon: it is saved at once and the colours are recomputed |
-| `D`, then click inside a polygon | delete that polygon |
-| `Esc` / `Q` | drop the polygon being drawn / quit |
-
-- Colours: red = not drivable, orange = drivable but cut off from the largest connected area. The title shows both areas in hectares,
-  so a successful connection is visible as the largest area growing and the orange disappearing.
-- The edits are stored in `assets/twin/<name>/drivable_edits.json` (polygons in local metres, applied in order). The automatic
-  grids are never modified: delete the file (or `--clear`) to go back, and a rebuilt twin keeps the edits.
-- They are used wherever a UGV route is planned (`run_fleet.py` including its waypoint window, `run_nav.py`, `run_team.py`).
-  UAVs ignore them.
-- **Allow only changes where routes may go, not the collision ground.** Obstacle cells are raised by up to 0.6 m in the ground
-  mesh and 3D structures keep their collision, so a route through an allowed area can still hit something real. The window
-  (and `--allow`) warns when a polygon covers raised cells. Flattening the ground there is not implemented.
-- Block is complete on its own: routes never enter a blocked polygon.
-- The preview uses the Warthog footprint (`--robot`, `--max-slope` change it); the planner always uses each robot's own.
-- Without a display: `--allow X0 Y0 X1 Y1 X2 Y2 ...`, `--block ...`, `--list`, `--clear`.
-
-**Checked on the pond twin.** The parking lot in the south-west (1.7 ha) is drivable but not connected to the main area for a
-Warthog: the two meet in an alley between buildings at about (139, 268), 1.5 m apart. An allow rectangle over that alley
-(136–143, 264–273) raised the largest connected area from 12.77 to 14.46 ha, and a route from the lawn to the parking lot
-(638 m) was planned; without the edit the same route is refused. That rectangle covers 9 m² of raised cells, so the drive
-itself was not tested and may bump there. Only the command-line form and simulated clicks were tested, not the real window.
-
 
 ## 3. Prepare the robots (once)
 
@@ -218,7 +179,70 @@ python scripts/prepare_robots.py --starling   # Starling 2 Max meshes -> assets/
 
 ## 4. Run navigation 
 
-### teleoperation (single UAV or single UGV)
+## 4a. Correct the drivable area (automatic speckle filter + optional hand edits)
+
+Where a UGV may drive is decided automatically: the semantic grid (ground / obstacle / roof / no data), a slope limit, and the
+robot's footprint. But some sensor noises or visual difficulties such as under tree canopy or shadow make some roads undrivable. You can optionally draw polygons to manually make some parts drivable by removing some meshes.
+
+Two corrections are laid over the automatic result. Neither changes the twin's files, and both are used wherever a UGV route is
+planned (`run_fleet.py` and its waypoint window, `run_nav.py`, `run_team.py`, `run_teleop.py`):
+
+1. **Speckle filter (automatic, on by default).** Isolated obstacle blobs of at most 0.5 m² are ignored. On the pond twin they are
+   about 0.16 ha of scattered specks, most of them under trees. The filter cannot tell a speck from a real object of the same
+   size: a thin pole or trunk (blob ≤ 0.5 m²) is ignored too, in planning and in collision. On pond only 0.1% of the speck cells
+   had any low 3D structure near them, so this is rare; draw a block polygon where it matters, or lower the size with `S`.
+2. **Hand-drawn polygons (optional).** An **allow** polygon makes the cells inside drivable, a **block** polygon forbids them.
+   Use them for what the filter cannot know: a narrow real passage you want to open, an object that was only there on the survey
+   day, or a lawn the experiment must not enter.
+
+In the sim the collision follows the planner, so a robot is not stopped by things the planner treats as ground:
+
+- the collision ground is lowered to the bare ground under ignored specks and inside allow polygons (the 0.6 m obstacle stubs go);
+- while the speckle filter is on, 3D structure collision faces lower than 2 m over planner ground (more than 0.5 m from any
+  obstacle that is still avoided) are dropped. These are fragments meshed from the same sparse returns; on pond they are 15 k of
+  1.93 M faces (`mesh`) and 133 k of 8.4 M (`voxel`). Inside allow polygons the 3D collision is kept, so a wall stays a wall.
+- Block polygons only affect planning.
+
+```bash
+conda activate umasstwin
+python scripts/edit_drivable.py --config configs/pond.json
+```
+
+| Input | Action |
+|---|---|
+| mouse wheel / right drag (or middle drag) / `F` | zoom at the cursor / pan / back to the full map. Zoomed in, the map is shown at the ortho's full resolution |
+| `H` | hide / show the colours to look at the map underneath |
+| `S` | speckle filter size: 0 (off) → 0.25 → 0.5 → 1 → 2 m², recomputed at once |
+| `A` / `B` | start an **allow** polygon (cells inside become drivable) / a **block** polygon (cells inside are forbidden) |
+| left click | add a corner; right click (no drag) / `Backspace` removes the last one |
+| `Enter` | finish the polygon: it is saved at once and the colours are recomputed |
+| `D`, then click inside a polygon | delete that polygon |
+| `Esc` / `Q` | drop the polygon being drawn / quit |
+
+- Colours: red = not drivable, orange = drivable but cut off from the largest connected area, yellow = specks the filter ignores.
+  The title shows both areas in hectares, so a successful connection is visible as the largest area growing and the orange
+  disappearing.
+- The settings are stored in `assets/twin/<name>/drivable_edits.json` (`speckle_m2` and the polygons in local metres, applied in
+  order). Without the file the default filter (0.5 m²) is used and there are no polygons. `--clear` goes back to that, a rebuilt
+  twin keeps the file, and UAVs ignore it.
+- Allow polygons over real walls: the ground stubs are flattened, but 3D structures keep their collision. The window (and
+  `--allow`) says how much of a new polygon was obstacle.
+- The preview uses the Warthog footprint (`--robot`, `--max-slope` change it); the planner always uses each robot's own.
+- Without a display: `--speckle M2`, `--allow X0 Y0 X1 Y1 X2 Y2 ...`, `--block ...`, `--list`, `--clear`.
+
+**Checked on the pond twin** (Warthog, slope < 15°). Largest connected drivable area by speckle filter size:
+
+| filter | off | 0.25 m² | **0.5 m² (default)** | 1 m² | 2 m² |
+|---|---|---|---|---|---|
+| largest connected area | 12.77 ha | 14.94 ha | **15.10 ha** | 15.21 ha | 15.30 ha |
+| parking lot connected | no | yes | yes | yes | yes |
+
+Route from the parking lot (200, 60) to the lawn north-east of it (311, 297), default settings: refused without the filter;
+with it, a 286 m route that a Warthog drove to the end in the sim with both `--collision mesh` and `--collision voxel`
+(goal error 0.39 m). Before the structure-collision cleanup the same drive stopped after 126 m on open paving at (236, 172),
+against low fragments that the semantic grid called ground. The earlier 2 UGV + 2 UAV test routes still reach their goals.
+
+## 4b. teleoperation (single UAV or single UGV)
 `scripts/run_teleop.py` puts one robot in a twin and lets you drive or fly it with the keyboard. Select the robot type with
 `--platform ugv` (Warthog) or `--platform uav` (Starling 2 Max). The views are the same as in `run_fleet.py`
 (third-person follow, fixed top view, free camera, trajectory line).
@@ -259,7 +283,7 @@ command), `trajectory.png` (the path on the map), `result.json` (distance, durat
 flew 69 m on a climbing curve (z 6 → 22 m); the Warthog drove 75 m on a curve. The follow view and trajectory line were checked on
 a screenshot. Real key presses and the start-selection window were not tested (the window shares its code with `run_fleet.py`).
 
-### manual waypoint navigation (single ~ multi UAV-UGV)
+## 4c. manual waypoint navigation (single ~ multi UAV-UGV)
 `scripts/run_fleet.py` is the main experiment script: any number of UGVs and UAVs in one twin, each with its own
 waypoints, watched live with every robot's trajectory drawn in its own colour.
 
@@ -285,7 +309,9 @@ python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1 --speed 3
 | Input | Action |
 |---|---|
 | left click | add a waypoint for the current robot (the first click is its start) |
-| right click / `Backspace` | remove the last waypoint |
+| right click (no drag) / `Backspace` | remove the last waypoint |
+| mouse wheel / right drag (or middle drag) / `F` | zoom at the cursor / pan / back to the full map. Zoomed in, the map is shown at the ortho's full resolution |
+| `H` | hide / show the red and orange colours to look at the map underneath |
 | `R` | clear the current robot's waypoints |
 | `Enter` / `Space` / the green button | plan this robot's route and move on to the next robot; after the last robot the sim starts |
 | `Q` or closing the window | cancel |
@@ -328,7 +354,26 @@ python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1 --speed 3
 | `trajectory_<robot>.csv` | per frame (30 Hz): pose, yaw, UTM, target waypoint |
 | `result.json` | per robot: status (`reached` / `timeout` / `stuck` / `flipped` / `crashed`), distance, waypoint times, goal error |
 | `topview.mp4` | only with `--record`: fixed top view of the whole map with the trajectories |
-| `<robot>_rgb.mp4`, `<robot>_depth.mp4` | only with `--record-ego`: D455-like camera on every robot (slow) |
+| `<robot>_chase.mp4` | only with `--record-chase`: third-person view behind each robot (same framing as the viewer's follow mode) |
+| `<robot>_rgb.mp4`, `<robot>_depth.mp4` | only with `--record-ego`: D455-like camera on every robot, previews (depth colourised, 0–20 m) |
+| `<robot>/rgb/<frame>.jpg`, `<robot>/depth/<frame>.png` | only with `--record-ego`: RGB (JPEG q95) and uint16 depth in mm (0 = no depth) of the same camera at the same instant: pixel-aligned, one K |
+| `<robot>/intrinsics.json` | K, image size, depth scale (0.001), depth range, frame conventions |
+| `<robot>/cameras.csv` | per RGB-D frame: time, file names, valid depth fraction, camera-to-world `T_wc` (3×4, OpenCV optical frame: x right, y down, z forward; world = local metres) and UTM |
+
+**Recording everything:** `--record-all` = `--record` + `--record-chase` + `--record-ego`. Every video and the RGB-D frames
+are written at `--record-fps` (default 10; a divisor of 30). `<frame>` is the `frame` column of `trajectory_<robot>.csv`,
+which stays at 30 Hz, so with 10 fps every third trajectory row has an image.
+
+```bash
+python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1 --speed 3 --collision voxel --headless --record-all
+```
+
+A point is back-projected with `X_world = T_wc · [d · K⁻¹ (u, v, 1)ᵀ, 1]`, where `d` = depth / 1000 is z-depth along the optical axis.
+Checked on a 20 s pond run (2 Warthogs + 1 Starling): back-projected ground pixels lie on the terrain height map
+within a median of 2 cm (95–100 % within 0.2 m), and depth edges coincide with the RGB tree outlines.
+- Each recorded frame renders 2 cameras per robot + the top view. In the run above (headless, 3 robots, 10 fps) 20 s of sim
+  took 53 s, and each robot wrote about 0.37 MB per RGB-D frame (JPEG + 16-bit PNG), i.e. about 220 MB per robot per minute.
+- The D455 depth range is 0.52–20 m. A Starling cruising higher than 20 m above the ground gets frames with no depth (`valid_depth` = 0).
 
 - Other options: `--speed` (UGV, default 1 m/s; the Warthog runs here used 3), `--uav-speed` (default 3 m/s), `--agl`, `--clearance`,
   `--collision {mesh,voxel,none}` (section 6), `--max-seconds` (default 900), `--plan-only` (stop after `plan.png`).
@@ -346,32 +391,9 @@ python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1 --speed 3
 
 The scripts below are the earlier single-purpose experiments. They still work and record more camera views.
 
-
-## 5. Compare texture using Blender
-
-```bash
-# Without a driving log: place the D455 at LIMO camera height at map coordinates (x y yaw°). yaw 0 = east, 90 = north
-blender --python scripts/blender_twin.py -- --twin assets/twin/library/full --at 170 150 90
-
-# Several viewpoints as stills without a window (frame 0, 1, ... = order of --at)
-blender -b --python scripts/blender_twin.py -- --twin assets/twin/library/full \
-    --at 170 150 90 --at 150 135 0 --render outputs/blender/library --frames 0 2 1
-
-# With a driving log, follow that trajectory
-blender --python scripts/blender_twin.py -- --twin assets/twin/library/full --run outputs/nav/library_000
-```
-
-- `Numpad 0` = D455 view; viewport shading is Material Preview. Leave colour management at `Standard`.
-- Colour adjustment: in the Shader editor, changing `Gain` / `Saturation` / `Gamma` inside the `TwinShade` group applies to all tiles immediately.
-  Write the chosen values into `configs/library.json` as `"grade": {"gain": 1.2, "saturation": 1.1, "gamma": 0.95}` and rerun the commands of step 2
-  to bake them into the textures. After that, set the knobs back to 1 in Blender and run `for im in bpy.data.images: im.reload()`.
-- Checking the source: set `ShowSource` to 1. Blue = point colour, light blue = filled with surrounding colour, orange = no colour information (material mean colour).
-- When mesh / resolution options change, bake a small area with `--region` and render `--twin assets/twin/library/crop` with the same `--at` to compare.
-- Full description and parameter table: [docs/blender_tuning.md](docs/blender_tuning.md)
-
 --- below is modyfying.
 
-## 5a. Single UGV (`run_nav.py`)
+## 4d. Single UGV (`run_nav.py`)
 
 ```bash
 conda activate umasstwin
@@ -390,7 +412,7 @@ python scripts/run_nav.py --config configs/library.json --waypoints 150 140 190 
 
 - Waypoints are local m read from `assets/twin/library/map.png` (the first point is the start). `--plan-only` lets you check the path first.
 
-## 5b. Single UAV (`run_uav.py`)
+## 4e. Single UAV (`run_uav.py`)
 
 ```bash
 conda activate umasstwin
@@ -420,7 +442,7 @@ python scripts/run_uav.py --waypoints 104 171 130 171 --agl 1.5 --clearance -100
 **Verification (`outputs/uav/run_000`, blue_wall, `--uav quad`)**: all 3 waypoints reached (takeoff 4.1 s, 12.0 / 22.0 / 28.6 s), planned 60.8 m / flown 60.7 m,
 goal error 0.11 m, maximum path deviation 0.29 m, 857 frames, 77% valid depth pixels.
 
-## 5c. One UGV + one UAV on the same path (`run_team.py`)
+## 4f. One UGV + one UAV on the same path (`run_team.py`)
 
 ```bash
 conda activate umasstwin
@@ -438,7 +460,7 @@ python scripts/run_team.py --config configs/blue_wall_aerial.json --waypoints 95
 - Output: `combined.mp4` (map seen from above + third person + D455 RGB/depth of both robots), `topview.mp4`, `chase.mp4`,
   `ugv_rgb/depth.mp4`, `uav_rgb/depth.mp4`, `depth_ugv/`, `depth_uav/`, `trajectory_ugv.csv`, `trajectory_uav.csv`, `result.json`.
 
-## 5d. Robot details and the live viewer
+## 4g. Robot details and the live viewer
 
 The default UGV is the **Clearpath Warthog** and the default UAV is the **ModalAI Starling 2 Max**
 (`--robot warthog`, `--uav starling`). The older results in this README (LIMO, 1 kg generic quad) were produced
@@ -491,6 +513,28 @@ python scripts/run_team.py --config configs/pond.json --waypoints 160 300 185 40
 turning at waypoints), goal error 0.37 m; Starling 328 m, 0 contacts. Starling with the mesh model alone
 (`outputs/uav/pond_starling_mesh`, `--speed 4`): 2 waypoints, 89.0 m in 35.5 s, goal error 0.09 m, max cross-track 1.15 m.
 The Warthog + mesh-model Starling combination and the viewer keys have only been smoke-tested (a few seconds, no errors).
+
+## 5. Compare texture using Blender
+
+```bash
+# Without a driving log: place the D455 at LIMO camera height at map coordinates (x y yaw°). yaw 0 = east, 90 = north
+blender --python scripts/blender_twin.py -- --twin assets/twin/library/full --at 170 150 90
+
+# Several viewpoints as stills without a window (frame 0, 1, ... = order of --at)
+blender -b --python scripts/blender_twin.py -- --twin assets/twin/library/full \
+    --at 170 150 90 --at 150 135 0 --render outputs/blender/library --frames 0 2 1
+
+# With a driving log, follow that trajectory
+blender --python scripts/blender_twin.py -- --twin assets/twin/library/full --run outputs/nav/library_000
+```
+
+- `Numpad 0` = D455 view; viewport shading is Material Preview. Leave colour management at `Standard`.
+- Colour adjustment: in the Shader editor, changing `Gain` / `Saturation` / `Gamma` inside the `TwinShade` group applies to all tiles immediately.
+  Write the chosen values into `configs/library.json` as `"grade": {"gain": 1.2, "saturation": 1.1, "gamma": 0.95}` and rerun the commands of step 2
+  to bake them into the textures. After that, set the knobs back to 1 in Blender and run `for im in bpy.data.images: im.reload()`.
+- Checking the source: set `ShowSource` to 1. Blue = point colour, light blue = filled with surrounding colour, orange = no colour information (material mean colour).
+- When mesh / resolution options change, bake a small area with `--region` and render `--twin assets/twin/library/crop` with the same `--at` to compare.
+- Full description and parameter table: [docs/blender_tuning.md](docs/blender_tuning.md)
 
 ## 6. Structure collision (mesh collision for buildings / trees / cars)
 
@@ -903,7 +947,7 @@ attaches `d455_link` and records wheel radius, track and camera link in `assets/
 configs/blue_wall.json      session config (session_dir, las, bbox_utm, origin)
 scripts/
   build_twin.py             session → digital twin (prep / calib / ground / bake / export)
-  edit_drivable.py          hand-drawn allow / block polygons over the automatic drivable area
+  edit_drivable.py          speckle filter + hand-drawn allow / block polygons over the automatic drivable area
   run_teleop.py             keyboard teleoperation of one UGV or one UAV (Isaac Gym)
   run_fleet.py              main experiment: N UGVs + M UAVs, waypoint picking on the map, live trajectories (Isaac Gym)
   run_nav.py                UGV waypoint navigation + three-view recording (Isaac Gym)
@@ -926,6 +970,7 @@ umass_lidar/
   metashape.py              Metashape chunk loader (pose, depth map → cloud, aerial photo bank)
   nav.py                    traversability, A*, pure pursuit
   waypoint_ui.py            waypoint picking window on the top-view map (used by run_fleet.py)
+  map_view.py               mouse-wheel zoom / drag pan / full-resolution crop for the top-view map windows
   uav.py                    quadrotor URDF, rotor dynamics, geometric controller, 3D flight path
   sim.py, sim_assets.py     Isaac Gym helpers (twin loading, lighting, robot, camera)
   viz.py, mesh.py, io.py    map drawing, 2.5D mesh, I/O for the auxiliary tools

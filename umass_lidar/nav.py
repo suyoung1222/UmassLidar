@@ -17,15 +17,26 @@ def slope_deg(h, res):
 
 
 EDITS_FILE = "drivable_edits.json"
+SPECKLE_M2 = 0.5    # default: isolated obstacle blobs up to this area are ignored (see speckle_mask)
 
 
 def load_drivable_edits(twin_root):
-    """Manual corrections of the drivable area drawn with scripts/edit_drivable.py:
-    [dict(type="allow" | "block", polygon=[[x, y], ...])] in local metres, applied in order. [] if none."""
+    """Corrections of the automatic drivable area, applied in order by traversable_mask:
+    [dict(type="speckle", max_m2=...)] followed by the hand-drawn polygons of scripts/edit_drivable.py
+    [dict(type="allow" | "block", polygon=[[x, y], ...])] in local metres.
+    The speckle entry is always there (from the file's "speckle_m2", else SPECKLE_M2; 0 = off)."""
     import json
     from pathlib import Path
     f = Path(twin_root) / EDITS_FILE
-    return json.loads(f.read_text()).get("edits", []) if f.exists() else []
+    d = json.loads(f.read_text()) if f.exists() else {}
+    polys = [e for e in d.get("edits", []) if e.get("type") in ("allow", "block")]
+    return [dict(type="speckle", max_m2=float(d.get("speckle_m2", SPECKLE_M2)))] + polys
+
+
+def describe_edits(edits):
+    sp = next((e["max_m2"] for e in edits or [] if e["type"] == "speckle"), 0)
+    n = sum(e["type"] != "speckle" for e in edits or [])
+    return (f"obstacle blobs <= {sp:g} m2 ignored" if sp else "speckle filter off") + f", {n} hand-drawn polygons"
 
 
 def polygon_mask(shape, res, polygon):
@@ -36,17 +47,52 @@ def polygon_mask(shape, res, polygon):
     return m.astype(bool)
 
 
+def speckle_mask(blocked, res, max_m2):
+    """Blocked cells that form isolated blobs of at most max_m2 (8-connected). In LiDAR twins these
+    are mostly a few low-branch / noise returns under tree canopy in the robot height band; inflated
+    by the robot footprint they join into walls that cut drivable areas apart."""
+    if not max_m2 or max_m2 <= 0:
+        return np.zeros(blocked.shape, bool)
+    lab, n = ndimage.label(blocked, structure=np.ones((3, 3)))
+    if n == 0:
+        return np.zeros(blocked.shape, bool)
+    area = np.bincount(lab.ravel(), minlength=n + 1) * res * res
+    small = area <= max_m2
+    small[0] = False
+    return small[lab]
+
+
+def cleared_mask(shape, res, blocked, edits):
+    """Cells that the edits turn into ground: ignored speckles and "allow" polygons, minus later
+    "block" polygons. Used by the planners (no obstacle, no stub slope) and by sim.add_twin (the
+    collision ground is flattened there)."""
+    clear = np.zeros(shape, bool)
+    for e in edits or []:
+        if e["type"] == "speckle":
+            if blocked is not None:
+                clear |= speckle_mask(blocked, res, e["max_m2"])
+        else:
+            clear[polygon_mask(shape, res, e["polygon"])] = e["type"] == "allow"
+    return clear
+
+
 def traversable_mask(h, res, max_slope_deg=15.0, robot_radius=0.4, margin_m=2.0, blocked=None, edits=None):
     """Cells the robot footprint can occupy: every cell within robot_radius is below max slope
     and not in `blocked` (e.g. unobserved cells of the semantic grid).
     edits (load_drivable_edits) override both tests cell by cell before the footprint is applied:
-    "allow" polygons clear them, "block" polygons set them."""
+    ignored speckles and "allow" polygons clear them, "block" polygons set them."""
     k = max(1, int(np.ceil(robot_radius / res)))
+    clear = cleared_mask(h.shape, res, blocked, [e for e in edits or [] if e["type"] == "speckle"])
+    if clear.any():
+        # the 0.6 m collision stubs of ignored speckles would still show up as steep slope at their edges
+        h = np.where(ndimage.binary_dilation(clear, iterations=2), ndimage.minimum_filter(h, 7), h)
     bad = slope_deg(h, res) >= max_slope_deg
     if blocked is not None:
         bad |= blocked
+    bad &= ~clear
     for e in edits or []:
-        bad[polygon_mask(bad.shape, res, e["polygon"])] = e["type"] == "block"
+        if e["type"] != "speckle":
+            bad[polygon_mask(bad.shape, res, e["polygon"])] = e["type"] == "block"
     yy, xx = np.ogrid[-k:k + 1, -k:k + 1]
     ok = ~ndimage.binary_dilation(bad, structure=(xx * xx + yy * yy) <= k * k)
     m = int(margin_m / res)

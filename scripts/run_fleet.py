@@ -29,7 +29,14 @@ Outputs in --out (default outputs/fleet/<twin>_<time>):
     trajectory_<robot>.csv      per frame: pose, UTM, target waypoint
     result.json                 per robot: reached waypoints, distance, goal error, status
     topview.mp4                 with --record: fixed top view of the whole map with the trajectories
-    <robot>_rgb.mp4 / _depth.mp4   with --record-ego: D455 on every robot (slow)
+    <robot>_chase.mp4           with --record-chase: third-person view behind every robot
+    <robot>_rgb.mp4 / _depth.mp4   with --record-ego: D455 on every robot, previews (depth colourised)
+    <robot>/rgb/<frame>.jpg     with --record-ego: D455 RGB frames                    } same camera, same
+    <robot>/depth/<frame>.png   with --record-ego: uint16 depth in mm, 0 = no depth   } pixel grid, same time
+    <robot>/intrinsics.json     K, image size, depth scale, frame convention
+    <robot>/cameras.csv         per recorded frame: t, camera-to-world 4x4 (OpenCV optical frame) and UTM
+    --record-all = --record + --record-chase + --record-ego. Every video and frame set is written at
+    --record-fps (default 10); <frame> is the frame column of trajectory_<robot>.csv (logged at 30 Hz).
 """
 from isaacgym import gymapi  # noqa: I001
 
@@ -295,11 +302,22 @@ def main():
     ap.add_argument("--view", default="top", help="viewer camera at start: top, free, or a robot name (ugv1, uav1, ...)")
     ap.add_argument("--hold", action="store_true", help="keep the viewer open after every robot has finished")
     ap.add_argument("--record", action="store_true", help="write topview.mp4 (whole map + trajectories)")
-    ap.add_argument("--record-ego", action="store_true", help="also write D455 RGB / depth videos of every robot (slow)")
+    ap.add_argument("--record-ego", action="store_true",
+                    help="also write the D455 RGB-D of every robot: preview videos + aligned RGB / uint16 depth frames (slow)")
+    ap.add_argument("--record-chase", action="store_true", help="also write a third-person video of every robot")
+    ap.add_argument("--record-all", action="store_true", help="--record + --record-chase + --record-ego")
+    ap.add_argument("--record-fps", type=float, default=10.0,
+                    help="frame rate of every recording (videos and RGB-D frames); a divisor of 30 (30, 15, 10, 6, 5, ...)")
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--debug-shot", type=float, nargs="+", default=None, help=argparse.SUPPRESS)  # viewer screenshots at t
     a = ap.parse_args()
-    a.record = a.record or a.record_ego
+    if a.record_all:
+        a.record = a.record_chase = a.record_ego = True
+    a.record = a.record or a.record_ego or a.record_chase
+    rec_every = max(1, int(round(FPS / a.record_fps)))
+    if abs(FPS / rec_every - a.record_fps) > 1e-6:
+        print(f"[fleet] --record-fps {a.record_fps:g} is not a divisor of {FPS}: recording at {FPS / rec_every:g} fps")
+    a.record_fps = FPS / rec_every
 
     twin, cfg = S.resolve_twin(a.config, a.variant)
     gprefix = twin.parent / "ground"
@@ -328,8 +346,7 @@ def main():
     print(f"[fleet] {cfg['name']}: " + ", ".join(f"{r['name']} ({r['model']})" for r in spec))
     world = dict(h=h, sem=sem, res=res, origin=origin, size_xy=size, twin=twin, dsm=None,
                  edits=nav.load_drivable_edits(twin.parent))
-    if world["edits"]:
-        print(f"[fleet] {len(world['edits'])} manual drivable-area edits ({twin.parent / nav.EDITS_FILE})")
+    print(f"[fleet] drivable area: {nav.describe_edits(world['edits'])}")
     if any(r["type"] == "uav" for r in spec):
         world["dsm"] = U.surface_model(h, U.structure_top(twin, h.shape, res), res)
 
@@ -416,16 +433,38 @@ def main():
         follow = a.view if a.view in targets or a.view == "top" else None
         viewer = S.FollowViewer(gym, sim, env, targets, follow, overview=overview, colors=colors)
     top = writer = None
-    egos, ego_w = {}, {}
+    egos, ego_w, ego_csv, chases, chase_w = {}, {}, {}, {}, {}
     if a.record:
         import imageio
+        vid = lambda path: imageio.get_writer(path, fps=a.record_fps, quality=7, macro_block_size=1)  # noqa: E731
         top = S.TopDownCamera(gym, env, size / 2, size, gz, hfov=30.0)
-        writer = imageio.get_writer(out / "topview.mp4", fps=FPS, quality=7, macro_block_size=1)
-        if a.record_ego:
-            for r in robots:
-                egos[r.name] = S.RGBDCamera(gym, env, r.robot, 0.0 if r.kind == "ugv" else 30.0)
-                ego_w[r.name] = [imageio.get_writer(out / f"{r.name}_{k}.mp4", fps=FPS, quality=7, macro_block_size=1)
-                                 for k in ("rgb", "depth")]
+        writer = vid(out / "topview.mp4")
+        for r in robots:
+            if a.record_chase:
+                chases[r.name] = S.ChaseCamera(gym, env, r.view_dist)
+                chase_w[r.name] = vid(out / f"{r.name}_chase.mp4")
+            if a.record_ego:
+                cam = egos[r.name] = S.RGBDCamera(gym, env, r.robot, 0.0 if r.kind == "ugv" else 30.0)
+                ego_w[r.name] = [vid(out / f"{r.name}_{k}.mp4") for k in ("rgb", "depth")]
+                d = out / r.name
+                (d / "rgb").mkdir(parents=True, exist_ok=True); (d / "depth").mkdir(exist_ok=True)
+                sp_ = cam.spec
+                (d / "intrinsics.json").write_text(json.dumps(dict(
+                    camera="D455-like pinhole, RGB and depth rendered by the same camera (pixel-aligned, same K)",
+                    width=sp_["width"], height=sp_["height"], K=cam.K, distortion=[0.0] * 5, fps=a.record_fps,
+                    depth_scale=0.001, depth_unit="mm, uint16 PNG, 0 = out of range",
+                    depth_min_m=sp_["depth_min"], depth_max_m=sp_["depth_max"],
+                    depth_type="z-depth along the optical axis (not ray length)",
+                    pitch_down_deg=0.0 if r.kind == "ugv" else 30.0,
+                    pose_frame="cameras.csv T_wc = camera-to-world of the OpenCV optical frame "
+                               "(x right, y down, z forward), world = twin local metres (x east, y north, z up); "
+                               "UTM = local + origin_utm",
+                    origin_utm=meta["origin"]), indent=2))
+                f_ = open(d / "cameras.csv", "w", newline="")
+                ego_csv[r.name] = (f_, csv.writer(f_))
+                ego_csv[r.name][1].writerow(["frame", "t", "rgb", "depth", "valid_depth"]
+                                            + [f"T{i}{j}" for i in range(3) for j in range(4)]
+                                            + ["utm_e", "utm_n", "h_ell"])
 
     files, logs = {}, {}
     for r in robots:
@@ -466,7 +505,10 @@ def main():
                                        r.target_wp()])
                 if viewer is not None:
                     viewer.track(r.name, pos)
-            if a.record:
+            if a.record and frame % rec_every == 0:
+                for r in robots:
+                    if r.name in chases:
+                        chases[r.name].place(*r.pose())
                 gym.step_graphics(sim)
                 gym.render_all_camera_sensors(sim)
                 ti = top.image(sim)
@@ -484,9 +526,20 @@ def main():
                 label(ti, f"t={t:6.1f}s   " + "   ".join(f"{r.name} {r.dist:.0f} m" for r in robots), scale=0.55)
                 writer.append_data(ti)
                 for r in robots:
+                    if r.name in chases:
+                        ci = chases[r.name].image(sim)
+                        label(ci, f"{r.name}  t={t:6.1f}s  {r.dist:.0f} m")
+                        chase_w[r.name].append_data(ci)
                     if r.name in egos:
-                        rgb_, d16, _ = egos[r.name].read(sim)
+                        rgb_, d16, vf = egos[r.name].read(sim)
                         ego_w[r.name][0].append_data(rgb_); ego_w[r.name][1].append_data(depth_vis(d16, max_m=20.0))
+                        n_rgb, n_d = f"rgb/{frame:06d}.jpg", f"depth/{frame:06d}.png"
+                        cv2.imwrite(str(out / r.name / n_rgb), rgb_[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
+                        cv2.imwrite(str(out / r.name / n_d), d16)
+                        T = egos[r.name].optical_pose()
+                        ego_csv[r.name][1].writerow([frame, f"{t:.3f}", n_rgb, n_d, f"{vf:.3f}",
+                                                     *[f"{v:.6f}" for v in T[:3].ravel()],
+                                                     *[f"{T[i, 3] + origin[i]:.3f}" for i in range(3)]])
             frame += 1
         if viewer is not None and not viewer.step():
             break
@@ -496,11 +549,14 @@ def main():
 
     for f in files.values():
         f.close()
-    for w_ in ([writer] if writer else []) + [w_ for ws in ego_w.values() for w_ in ws]:
+    for f_, _ in ego_csv.values():
+        f_.close()
+    for w_ in ([writer] if writer else []) + list(chase_w.values()) + [w_ for ws in ego_w.values() for w_ in ws]:
         w_.close()
     draw_map(base_png, size, robots, colors, out / "trajectories.png", key="traj")
     result = dict(success=all(r.status == "reached" for r in robots), mode=a.mode, twin=str(twin),
                   structure_collision=a.collision, time_s=frame / FPS, wall_s=round(time.time() - t0, 1), fps=FPS,
+                  record_fps=a.record_fps if a.record else None,
                   origin_utm=meta["origin"], crs=cfg.get("crs"),
                   robots={r.name: dict(type=r.kind, model=r.model, status=r.status if r.status != "running" else "timeout",
                                        color_rgb=[round(c, 2) for c in colors[r.name]],

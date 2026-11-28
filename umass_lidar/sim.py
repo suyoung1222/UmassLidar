@@ -91,6 +91,81 @@ def _add_static_mesh(gym, sim, V, F):
 COLLISION_FILES = {"mesh": "structure_collision.npz", "voxel": "structure_collision_voxel.npz"}
 
 
+def flatten_cleared(V, twin_root, meta):
+    """Lower the collision ground to the bare ground where the drivable-area edits say "this is ground"
+    (ignored obstacle speckles, allow polygons; see nav.load_drivable_edits), so the 0.6 m obstacle
+    stubs there do not stop a robot the planner sends through. Structure collision is not touched."""
+    from . import nav
+    gf, sf = twin_root / "ground_ground.npy", twin_root / "ground_semantic.npy"
+    if not (gf.exists() and sf.exists()):
+        return V
+    g, sem = np.load(gf), np.load(sf)
+    res = meta["mesh_res"]
+    clear = nav.cleared_mask(sem.shape, res, sem != 0, nav.load_drivable_edits(twin_root)) & ((sem == 1) | (sem == 2))
+    if not clear.any():
+        return V
+    ix = np.clip((V[:, 0] / res).astype(np.int64), 0, sem.shape[1] - 1)
+    iy = np.clip((V[:, 1] / res).astype(np.int64), 0, sem.shape[0] - 1)
+    hit = clear[iy, ix]
+    V = V.copy()
+    V[hit, 2] = g[iy[hit], ix[hit]]
+    print(f"[twin] collision ground flattened on {hit.sum() * res * res:.0f} m2 (drivable-area edits)")
+    return V
+
+
+def drop_outside_ground(V, F, twin_root, meta, margin_m=2.0):
+    """Ground collision faces over the no-data area outside the site (no-data connected to the map border),
+    farther than margin_m from any data. Nothing can be planned there, and the Isaac Gym viewer crashes
+    (segfault in draw_viewer) once all collision meshes together exceed about 21.5 M triangles, which
+    the full 0.25 m ground grid plus the voxel structure collision does on a large site."""
+    from scipy import ndimage
+    sf = twin_root / "ground_semantic.npy"
+    if not sf.exists():
+        return F
+    sem = np.load(sf)
+    res = meta["mesh_res"]
+    lab, _ = ndimage.label(sem == 3)
+    edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    outside = np.isin(lab, edge[edge > 0])
+    outside = ndimage.binary_erosion(outside, iterations=max(1, int(round(margin_m / res))), border_value=1)
+    c = np.asarray(V)[F].mean(1)
+    ix = np.clip((c[:, 0] / res).astype(np.int64), 0, sem.shape[1] - 1)
+    iy = np.clip((c[:, 1] / res).astype(np.int64), 0, sem.shape[0] - 1)
+    drop = outside[iy, ix]
+    if drop.any():
+        print(f"[twin] ground collision: {drop.sum()} of {len(F)} faces outside the site (no data) removed")
+    return F[~drop]
+
+
+def drop_low_clutter(V, F, twin_root, meta, below_m=2.0, keep_margin_m=0.5):
+    """Structure collision faces lower than below_m above the bare ground, over cells that the planner treats
+    as ground (semantic ground, or speckles ignored by the drivable-area edits) and farther than keep_margin_m
+    from any obstacle it still avoids. In LiDAR twins these are fragments meshed from a few low-branch or noise
+    returns: too sparse to be an obstacle in the semantic grid, but they stop a robot on open paving.
+    Only done while the speckle filter is on (nav.load_drivable_edits). Walls, cars, large trunks (still obstacles
+    in the planner) and everything above below_m keep their collision; a pole as small as a speckle does not."""
+    from scipy import ndimage
+
+    from . import nav
+    gf, sf = twin_root / "ground_ground.npy", twin_root / "ground_semantic.npy"
+    edits = nav.load_drivable_edits(twin_root)
+    if not (gf.exists() and sf.exists()) or not edits[0]["max_m2"]:
+        return F
+    g, sem = np.load(gf), np.load(sf)
+    res = meta["mesh_res"]
+    # allow polygons are not counted as ground here: a wall inside one keeps its 3D collision
+    avoid = (sem != 0) & ~nav.speckle_mask(sem != 0, res, edits[0]["max_m2"])
+    avoid = ndimage.binary_dilation(avoid, iterations=max(1, int(round(keep_margin_m / res))))
+    c = V[F].mean(1)
+    ix = np.clip((c[:, 0] / res).astype(np.int64), 0, sem.shape[1] - 1)
+    iy = np.clip((c[:, 1] / res).astype(np.int64), 0, sem.shape[0] - 1)
+    drop = ~avoid[iy, ix] & (c[:, 2] - g[iy, ix] < below_m)
+    if drop.any():
+        print(f"[twin] structure collision: {drop.sum()} low clutter faces over drivable ground removed "
+              f"(speckle filter on; drivable_edits.json speckle_m2 = 0 keeps them)")
+    return F[~drop]
+
+
 def add_twin(gym, sim, twin_dir, meta, structure_collision="mesh"):
     """Collision trimesh (2.5D ground + low obstacle stubs) + textured visual tiles
     (ground tiles and 3D structure tiles, see scripts/build_twin.py). Returns (env, actor).
@@ -100,14 +175,16 @@ def add_twin(gym, sim, twin_dir, meta, structure_collision="mesh"):
     True / False are accepted as "mesh" / "none"."""
     twin_dir = Path(twin_dir)
     mesh = load_glb_zup(twin_dir.parent / "ground.glb")
-    _add_static_mesh(gym, sim, mesh.vertices, mesh.faces)
+    V = flatten_cleared(np.asarray(mesh.vertices, np.float64), twin_dir.parent, meta)
+    _add_static_mesh(gym, sim, V, drop_outside_ground(V, np.asarray(mesh.faces), twin_dir.parent, meta))
     mode = {True: "mesh", False: "none", None: "none"}.get(structure_collision, structure_collision)
     if mode != "none":
         sc = twin_dir / COLLISION_FILES[mode]
         if sc.exists():
             d = np.load(sc)
-            _add_static_mesh(gym, sim, d["V"], d["F"])
-            print(f"[twin] structure collision ({mode}): {len(d['F'])} faces")
+            F = drop_low_clutter(d["V"], d["F"], twin_dir.parent, meta)
+            _add_static_mesh(gym, sim, d["V"], F)
+            print(f"[twin] structure collision ({mode}): {len(F)} faces")
         else:
             flag = " --mode voxel" if mode == "voxel" else ""
             print(f"[twin] no {sc.name}; structures are visual-only "
@@ -413,6 +490,7 @@ class RGBDCamera:
         lt.p = gymapi.Vec3(0.015, 0, 0)
         lt.r = gymapi.Quat.from_axis_angle(gymapi.Vec3(0, 1, 0), np.radians(pitch_down_deg))
         gym.attach_camera_to_body(self.handle, env, body, lt, gymapi.FOLLOW_TRANSFORM)
+        self.lt = lt
         self.body = gym.find_actor_rigid_body_index(env, robot.actor, link, gymapi.DOMAIN_ACTOR)
         self.robot = robot
         fx = spec["width"] / (2 * np.tan(np.radians(spec["hfov"]) / 2))
@@ -428,6 +506,47 @@ class RGBDCamera:
         return rgb, np.where(ok, d * 1000.0, 0).astype(np.uint16), float(ok.mean())
 
     def pose(self):
+        """(xyz, quat xyzw) of the camera link in the world (not the optical frame, see optical_pose)."""
         st = self.gym.get_actor_rigid_body_states(self.env, self.robot.actor, gymapi.STATE_POS)
         p, q = st["pose"]["p"][self.body], st["pose"]["r"][self.body]
         return [float(p["x"]), float(p["y"]), float(p["z"])], [float(q["x"]), float(q["y"]), float(q["z"]), float(q["w"])]
+
+    # Isaac Gym camera axes (x forward, y left, z up) -> OpenCV optical axes (x right, y down, z forward)
+    _GYM_TO_CV = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], dtype=np.float64)
+
+    def optical_pose(self):
+        """4x4 camera-to-world of the OpenCV optical frame (x right, y down, z forward), the frame in which
+        K and the depth image of read() hold: X_world = T @ [z * K^-1 (u, v, 1), 1]."""
+        from scipy.spatial.transform import Rotation
+        p, q = self.pose()
+        Rb = Rotation.from_quat(q).as_matrix()
+        lq = self.lt.r
+        Rl = Rotation.from_quat([lq.x, lq.y, lq.z, lq.w]).as_matrix()
+        T = np.eye(4)
+        T[:3, :3] = Rb @ Rl @ self._GYM_TO_CV
+        T[:3, 3] = np.asarray(p) + Rb @ np.array([self.lt.p.x, self.lt.p.y, self.lt.p.z])
+        return T
+
+
+class ChaseCamera:
+    """Third-person camera behind a robot (same framing as the viewer's follow mode), yaw smoothed."""
+
+    def __init__(self, gym, env, dist, width=960, height=540, hfov=70.0):
+        self.gym, self.env, self.w, self.h, self.dist = gym, env, width, height, dist
+        cp = gymapi.CameraProperties()
+        cp.width, cp.height, cp.horizontal_fov = width, height, hfov
+        cp.near_plane, cp.far_plane = 0.05, 2000.0
+        self.handle = gym.create_camera_sensor(env, cp)
+        self.yaw = None
+
+    def place(self, pos, yaw, smooth=0.15):
+        """Move behind (pos, yaw); call before render_all_camera_sensors."""
+        self.yaw = yaw if self.yaw is None else self.yaw + smooth * ((yaw - self.yaw + np.pi) % (2 * np.pi) - np.pi)
+        d, a = self.dist, self.yaw
+        self.gym.set_camera_location(self.handle, self.env,
+                                     gymapi.Vec3(pos[0] - d * np.cos(a), pos[1] - d * np.sin(a), pos[2] + 0.45 * d),
+                                     gymapi.Vec3(pos[0], pos[1], pos[2] + 0.1 * d))
+
+    def image(self, sim):
+        return self.gym.get_camera_image(sim, self.env, self.handle, gymapi.IMAGE_COLOR) \
+            .reshape(self.h, self.w, 4)[..., :3].copy()

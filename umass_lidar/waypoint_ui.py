@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import numpy as np
 
-HELP = "left click: add waypoint (first = start)   right click / Backspace: undo   R: clear   Enter / Space / button: next robot   Q: quit"
+from .map_view import HELP as VIEW_HELP, MapView
+
+HELP = ("left click: add waypoint (first = start)   right click / Backspace: undo   R: clear   Enter / Space: next robot   Q: quit\n"
+        f"{VIEW_HELP}, H = hide colours")
 
 
 def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None, min_points=2, max_px=2400):
@@ -22,12 +25,9 @@ def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None
     import matplotlib.pyplot as plt
 
     img = cv2.imread(str(map_png))[..., ::-1]
-    s = max(1, int(np.ceil(max(img.shape[:2]) / max_px)))
-    img = img[::s, ::s]
     sx, sy = size_xy
     fig, ax = plt.subplots(figsize=(11, 11 * sy / sx if sy <= sx else 11))
     fig.canvas.manager.set_window_title("Select waypoints")
-    ax.imshow(img, extent=[0, sx, 0, sy], origin="upper", interpolation="bilinear")
     shade = ax.imshow(np.zeros((2, 2, 4), np.float32), extent=[0, sx, 0, sy], origin="lower",
                       interpolation="nearest", visible=False, zorder=2)
     shade_key = [None]
@@ -49,11 +49,11 @@ def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None
         rgba[~drv[::k, ::k]] = (0.9, 0.05, 0.05, 0.42)
         if reach is not None:
             rgba[drv[::k, ::k] & ~reach[::k, ::k]] = (1.0, 0.6, 0.0, 0.5)
-        shade.set_data(rgba); shade.set_visible(True)
+        shade.set_data(rgba); shade.set_visible(st["overlay"])
 
     ax.set_xlim(0, sx); ax.set_ylim(0, sy); ax.set_aspect("equal")
     ax.set_xlabel("x east [m]"); ax.set_ylabel("y north [m]")
-    fig.subplots_adjust(left=0.07, right=0.99, top=0.93, bottom=0.11)
+    fig.subplots_adjust(left=0.07, right=0.99, top=0.91, bottom=0.11)
     from matplotlib.widgets import Button
     btn = {k: Button(fig.add_axes(rect), text, color=col, hovercolor="0.95") for k, (rect, text, col) in dict(
         next=([0.70, 0.015, 0.28, 0.05], "Next robot  (Enter)", "#b9f0b9"),
@@ -67,7 +67,7 @@ def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None
         if text:
             print(f"[select] {text}".replace("\n", " "), flush=True)
 
-    st = dict(i=0, pts=[], msg="", done=False)
+    st = dict(i=0, pts=[], msg="", done=False, overlay=True)
     routes, drawn, cur = {}, [], []
 
     def redraw():
@@ -87,7 +87,7 @@ def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None
                                        color="w", fontsize=9, weight="bold",
                                        bbox=dict(boxstyle="round,pad=0.15", fc="k", ec="none", alpha=0.6)))
         kind = ("UGV: red = not drivable" + (", orange = drivable but not connected to this start" if st["pts"] else "")) if r["type"] == "ugv" else "UAV: flies straight legs above everything"
-        ax.set_title(f"[{st['i'] + 1}/{len(robots)}] {r['name']} ({r['model']})  -  {kind}\n{HELP}", fontsize=10)
+        ax.set_title(f"[{st['i'] + 1}/{len(robots)}] {r['name']} ({r['model']})  -  {kind}\n{HELP}", fontsize=9)
         last = st["i"] == len(robots) - 1
         btn["next"].label.set_text("Start simulation  (Enter)" if last else f"Next: {robots[st['i'] + 1]['name']}  (Enter)")
         fig.canvas.draw_idle()
@@ -95,10 +95,9 @@ def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None
     def on_click(e):
         if e.inaxes is not ax or st["i"] >= len(robots) or getattr(fig.canvas.toolbar, "mode", ""):
             return                                             # toolbar zoom / pan is active
-        if e.button == 1:
-            st["pts"].append((float(e.xdata), float(e.ydata)))
-        elif e.button == 3 and st["pts"]:
-            st["pts"].pop()
+        if e.button != 1:
+            return                                             # right / middle: MapView (pan, or undo on a plain right click)
+        st["pts"].append((float(e.xdata), float(e.ydata)))
         say("")
         redraw()
 
@@ -152,6 +151,9 @@ def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None
             undo()
         elif e.key == "r":
             clear()
+        elif e.key == "h":
+            st["overlay"] = not st["overlay"]
+            shade_key[0] = None; redraw()
         elif e.key == "q":
             plt.close(fig)
 
@@ -160,6 +162,8 @@ def pick_routes(map_png, size_xy, robots, colors, validate=None, selectable=None
     # matplotlib's own key bindings would steal r (home), q (quit) and backspace (back)
     for k in ("keymap.home", "keymap.quit", "keymap.back", "keymap.save", "keymap.fullscreen"):
         plt.rcParams[k] = []
+    MapView(fig, ax, img, size_xy, max_px=max_px,
+            on_right_click=lambda e: undo() if st["i"] < len(robots) else None)
     fig.canvas.mpl_connect("button_press_event", on_click)
     fig.canvas.mpl_connect("key_press_event", on_key)
     redraw()
