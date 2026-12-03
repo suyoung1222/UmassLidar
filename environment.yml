@@ -33,3 +33,4 @@ dependencies:
       - xacro==2.1.1
       - pyyaml
       - pycolmap==3.12.5         # only scripts/eval_vo.py
+      - moderngl==5.13.0         # only scripts/render_replay.py (headless EGL point-cloud renderer)

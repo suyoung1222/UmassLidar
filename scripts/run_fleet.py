@@ -5,13 +5,17 @@
     # 1) pick the waypoints of every robot on the top-view map, then watch them navigate
     python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1
 
-    # 2) replay routes saved by an earlier run (routes.json is written into every --out)
-    python scripts/run_fleet.py --config configs/pond.json --mode file --routes outputs/fleet/<run>/routes.json
+    # 2) run routes planned beforehand with scripts/plan_fleet.py, or replay an earlier run (plan.json is
+    #    written into every --out): the saved A* / flight paths are driven as they are
+    python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --headless
+    python scripts/run_fleet.py --plan outputs/fleet/<run>/plan.json
 
 Modes (--mode):
     waypoint_select   (default) a window shows the twin's top view; click the waypoints of ugv1, ugv2,
                       ..., uav1, ... one robot after the other (first click = start). Then the sim opens.
-    file              read the routes from --routes (same JSON that waypoint_select writes).
+    file              read the routes from --routes plan.json (= --plan plan.json; scripts/plan_fleet.py or an
+                      earlier run). Saved paths are used as they are; waypoint-only entries (older routes.json)
+                      are planned on load; --replan plans every robot again.
     algorithm         FUTURE WORK: robots driven by an experiment algorithm instead of fixed waypoints.
                       See `AlgorithmPolicy` below for the interface that is reserved for it.
 
@@ -19,11 +23,13 @@ UGVs follow an A* ground path through their waypoints (pure pursuit); UAVs take 
 at  z = max(ground + --agl, structure top + --clearance)  and hover at the last waypoint.
 
 Viewer keys: 1..9 (top row or numpad) follow that robot in third person, M fixed top view of the whole
-map, 0 free camera, N trajectories on / off, arrows orbit / zoom, P pause. Every robot's travelled
+map, 0 free camera, N trajectories on / off, arrows orbit / zoom, P pause. T = manual control of the robot
+being followed (UGV: I/K forward / back, J/L turn; UAV: also U/O strafe, Y/H up / down; = / - speed); it
+moves with the camera when you switch robots, and a UAV you let go of hovers where it is. Every robot's travelled
 path is drawn in its own colour (also in the top view).
 
 Outputs in --out (default outputs/fleet/<twin>_<time>):
-    routes.json                 robots + waypoints (replay with --mode file)
+    plan.json                   robots, waypoints and planned paths (replay with --plan)
     plan.png                    planned routes on the map
     trajectories.png            travelled paths on the map, one colour per robot
     trajectory_<robot>.csv      per frame: pose, UTM, target waypoint
@@ -44,23 +50,21 @@ import argparse
 import csv
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy import ndimage
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "scripts"))
 from umass_lidar import nav, sim as S, uav as U  # noqa: E402
 from umass_lidar.viz import depth_vis, label  # noqa: E402
-from run_nav import plan as plan_ground  # noqa: E402
+from umass_lidar import fleet_plan as FP  # noqa: E402
 
 FPS = 30
-UGV_DEFAULT, UAV_DEFAULT = "warthog", "starling"
+UGV_DEFAULT, UAV_DEFAULT = FP.UGV_DEFAULT, FP.UAV_DEFAULT
 
 
 # ---------------------------------------------------------------- policies
@@ -98,17 +102,20 @@ class AlgorithmPolicy:
 class UGV:
     kind = "ugv"
 
-    def __init__(self, name, model, pts, world, a):
-        self.name, self.model, self.rcfg = name, model, S.robot_config(model)
+    def __init__(self, route, world, a):
+        """route: a planned robot entry of umass_lidar/fleet_plan.py (plan.json)."""
+        self.route = route
+        self.name, self.model, self.rcfg = route["name"], route["model"], S.robot_config(route["model"])
         h, res = world["h"], world["res"]
-        self.path, self.wps, self.ends = plan_ground(h, res, world["sem"], pts, self.rcfg, a.max_slope,
-                                                     np.random.default_rng(0), edits=world["edits"])
+        self.path, self.ends = np.asarray(route["path"], float)[:, :2], list(route["ends"])
+        self.wps = [tuple(q) for q in route.get("snapped") or route["waypoints"]]
         self.yaw0 = float(np.arctan2(*(self.path[min(5, len(self.path) - 1)] - self.path[0])[::-1]))
         self.v_max = a.speed or min(self.rcfg["max_speed"], 1.0)
         self.look = float(np.clip(0.8 * self.v_max, 0.4, 2.5))
         self.tol, self.world = a.goal_tol, world
         self.route_len = float(np.linalg.norm(np.diff(self.path, axis=0), axis=1).sum())
-        self.plan_xyz = np.column_stack([self.path, [h[int(p[1] / res), int(p[0] / res)] for p in self.path]])
+        self.plan_xyz = np.column_stack([self.path, [h[min(int(p[1] / res), h.shape[0] - 1), min(int(p[0] / res), h.shape[1] - 1)]
+                                                     for p in self.path]])
         self.i, self.reached, self.status, self.dist, self.traj = 0, [None] * len(self.ends), "running", 0.0, []
         self._prog, self.cmd = (0.0, None), (0.0, 0.0)
 
@@ -152,6 +159,13 @@ class UGV:
         self.cmd = cmd
         self.robot.command(*cmd)
 
+    def manual(self, axes, dt, w_max=1.2):
+        """Keyboard command (viewer.axes(): forward, left, up, turn) -> (v, w)."""
+        return self.v_max * axes[0], w_max * axes[3]
+
+    def release(self):
+        pass
+
     def target_wp(self):
         return min(self.i + 1, len(self.ends))
 
@@ -162,15 +176,13 @@ class UGV:
 class UAV:
     kind = "uav"
 
-    def __init__(self, name, model, pts, world, a):
-        self.name, self.model, self.p = name, model, U.MODELS[model]
-        h, res, size = world["h"], world["res"], world["size_xy"]
-        for q in pts:
-            if not (0 <= q[0] < size[0] and 0 <= q[1] < size[1]):
-                raise ValueError(f"waypoint {np.round(q, 1)} is outside the twin")
-        self.wps = [tuple(map(float, q)) for q in pts]
-        self.path, self.ends, self.alts = U.plan_flight(h, world["dsm"], res, pts, a.agl, a.clearance)
-        self.path[0, 2] += 0.12                               # body centre resting on the ground
+    def __init__(self, route, world, a):
+        """route: a planned robot entry of umass_lidar/fleet_plan.py (plan.json)."""
+        self.route = route
+        self.name, self.model, self.p = route["name"], route["model"], U.MODELS[route["model"]]
+        self.wps = [tuple(map(float, q)) for q in route["waypoints"]]
+        self.path, self.ends = np.asarray(route["path"], float).copy(), list(route["ends"])
+        self.alts = route.get("alts")
         self.targets = [1] + self.ends                        # take-off vertex, then the waypoints
         self.yaw0 = float(np.arctan2(*(self.path[2, :2] - self.path[1, :2])[::-1]))
         self.speed, self.tol, self.world = a.uav_speed, max(a.goal_tol, 0.5), world
@@ -178,6 +190,7 @@ class UAV:
         self.plan_xyz = self.path
         self.i, self.reached, self.status, self.dist, self.traj = 0, [None] * len(self.targets), "running", 0.0, []
         self._hold, self.yaw_cmd, self.contacts, self.view_dist = 0.0, self.yaw0, 0, 3.0
+        self.hover, self._mhold, self.manual_on = None, None, False   # keyboard control (see manual())
 
     def spawn(self, gym, sim, env, idx):
         self.gym, self.env = gym, env
@@ -206,13 +219,13 @@ class UAV:
         if self.status == "crashed":
             return None
         ti = min(self.i, len(tg) - 1)
-        goal = P[tg[ti]]
+        goal = P[tg[ti]] if not (done and self.hover is not None) else self.hover
         cpt, _ = U.carrot(P, 0 if ti == 0 else tg[ti - 1], tg[ti], pos, lookahead=max(1.5, self.speed))
         dg = np.linalg.norm(goal - pos)
         to_c = (goal if done else cpt) - pos
         vmax = min(self.speed, np.sqrt(2 * 1.5 * dg) + 0.2) if ti > 0 else min(2.0, dg + 0.3)
         v_des = to_c / max(np.linalg.norm(to_c), 1e-6) * min(vmax, np.linalg.norm(to_c) * 1.5)
-        if np.linalg.norm(v_des[:2]) > 0.5:
+        if np.linalg.norm(v_des[:2]) > 0.5 and not self.manual_on:
             self.yaw_cmd = float(np.arctan2(v_des[1], v_des[0]))
         if not done:
             self._hold = self._hold + self.dt if dg < self.tol else 0.0
@@ -242,6 +255,32 @@ class UAV:
     def idle(self):
         self.quad.apply_motors(np.zeros(4), self.raw)
 
+    def manual(self, axes, dt, climb=2.0, turn=1.2):
+        """Keyboard command like run_teleop.py: velocity in the heading frame while keys are held,
+        position hold where it stopped once they are released."""
+        if self.status == "crashed":
+            return None
+        self.manual_on = True
+        fwd, left, up, yaw_rate = axes
+        pos = self.raw["pos"]
+        self.yaw_cmd += turn * yaw_rate * dt
+        c, s = np.cos(self.yaw_cmd), np.sin(self.yaw_cmd)
+        if fwd or left or up:
+            v = np.array([self.speed * (c * fwd - s * left), self.speed * (s * fwd + c * left), climb * up])
+            self._mhold = pos + 0.3 * v                            # where it stops when the keys are released
+        else:
+            if self._mhold is None:
+                self._mhold = pos.copy()
+            d = self._mhold - pos
+            v = d * min(1.5, 2.0 / max(np.linalg.norm(d), 1e-6))
+        return v, self.yaw_cmd
+
+    def release(self):
+        """Manual control ended: hover where it is (after the mission) or go back to the route."""
+        if self.status == "reached":
+            self.hover = self._mhold if self._mhold is not None else np.array(self.raw["pos"])
+        self._mhold, self.manual_on = None, False
+
     def target_wp(self):
         return min(self.i, len(self.ends))
 
@@ -250,34 +289,6 @@ class UAV:
 
 
 # ---------------------------------------------------------------- helpers
-
-def fleet_spec(n_ugv, n_uav, ugv_model, uav_model):
-    return [dict(name=f"ugv{i + 1}", type="ugv", model=ugv_model) for i in range(n_ugv)] + \
-           [dict(name=f"uav{i + 1}", type="uav", model=uav_model) for i in range(n_uav)]
-
-
-def draw_map(base_png, size_xy, robots, colors, out, key="plan_xyz", px_per_m=None):
-    """Routes (key="plan_xyz") or travelled paths (key="traj") on the twin's map, one colour per robot."""
-    img = cv2.imread(str(base_png))
-    s = img.shape[1] / size_xy[0] if px_per_m is None else px_per_m
-    H = img.shape[0]
-    px = lambda P: np.column_stack([np.asarray(P)[:, 0] * s, H - np.asarray(P)[:, 1] * s]).astype(np.int32)   # noqa: E731
-    th = max(2, int(round(img.shape[1] / 700)))
-    for r in robots:
-        P = np.asarray(getattr(r, key))
-        if len(P) < 2:
-            continue
-        bgr = tuple(int(255 * c) for c in colors[r.name][::-1])
-        cv2.polylines(img, [px(P)], False, (0, 0, 0), th + 3, cv2.LINE_AA)
-        cv2.polylines(img, [px(P)], False, bgr, th, cv2.LINE_AA)
-        for j, w in enumerate(r.wps):
-            u = tuple(int(v) for v in px([w])[0])
-            cv2.circle(img, u, th * 3, bgr, -1, cv2.LINE_AA); cv2.circle(img, u, th * 3, (0, 0, 0), 2, cv2.LINE_AA)
-            if j == 0:
-                for col, t_ in (((0, 0, 0), th + 3), ((255, 255, 255), max(1, th - 1))):
-                    cv2.putText(img, r.name, (u[0] + th * 4, u[1] + th * 2), 0, 0.3 * th, col, t_, cv2.LINE_AA)
-    cv2.imwrite(str(out), img)
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -288,12 +299,17 @@ def main():
     ap.add_argument("--ugv-model", default=UGV_DEFAULT, help="UGV model from assets/robots/robots.json")
     ap.add_argument("--uav-model", default=UAV_DEFAULT, choices=sorted(U.MODELS))
     ap.add_argument("--mode", default="waypoint_select", choices=("waypoint_select", "file", "algorithm"))
-    ap.add_argument("--routes", default=None, help="routes.json for --mode file")
+    ap.add_argument("--routes", default=None, help="plan.json (scripts/plan_fleet.py, or the one every run writes) or an "
+                    "older routes.json, for --mode file")
+    ap.add_argument("--plan", default=None, help="same as --mode file --routes PLAN; --config defaults to the plan's twin")
+    ap.add_argument("--replan", action="store_true", help="--mode file: plan the saved waypoints again (A* / flight "
+                    "altitudes with this run's --max-slope / --agl / --clearance) instead of driving the saved paths")
     ap.add_argument("--speed", type=float, default=None, help="UGV m/s (default: robot max, capped 1.0)")
     ap.add_argument("--uav-speed", type=float, default=3.0, help="UAV cruise m/s")
-    ap.add_argument("--agl", type=float, default=5.0, help="UAV height above ground [m]")
-    ap.add_argument("--clearance", type=float, default=2.0, help="UAV min height above structures [m]")
-    ap.add_argument("--max-slope", type=float, default=15.0)
+    ap.add_argument("--agl", type=float, default=FP.DEFAULT_PARAMS["agl"], help="UAV height above ground [m] (planning)")
+    ap.add_argument("--clearance", type=float, default=FP.DEFAULT_PARAMS["clearance"],
+                    help="UAV min height above structures [m] (planning)")
+    ap.add_argument("--max-slope", type=float, default=FP.DEFAULT_PARAMS["max_slope"], help="UGV planning")
     ap.add_argument("--goal-tol", type=float, default=0.4)
     ap.add_argument("--max-seconds", type=float, default=900.0)
     ap.add_argument("--collision", choices=("mesh", "voxel", "none"), default="mesh")
@@ -308,7 +324,8 @@ def main():
     ap.add_argument("--record-all", action="store_true", help="--record + --record-chase + --record-ego")
     ap.add_argument("--record-fps", type=float, default=10.0,
                     help="frame rate of every recording (videos and RGB-D frames); a divisor of 30 (30, 15, 10, 6, 5, ...)")
-    ap.add_argument("--plan-only", action="store_true")
+    ap.add_argument("--plan-only", action="store_true", help="stop after plan.json / plan.png (scripts/plan_fleet.py "
+                    "does the same without importing Isaac Gym)")
     ap.add_argument("--debug-shot", type=float, nargs="+", default=None, help=argparse.SUPPRESS)  # viewer screenshots at t
     a = ap.parse_args()
     if a.record_all:
@@ -319,98 +336,70 @@ def main():
         print(f"[fleet] --record-fps {a.record_fps:g} is not a divisor of {FPS}: recording at {FPS / rec_every:g} fps")
     a.record_fps = FPS / rec_every
 
-    twin, cfg = S.resolve_twin(a.config, a.variant)
-    gprefix = twin.parent / "ground"
-    meta, h = S.load_terrain_data(gprefix)
-    sem = np.load(str(gprefix) + "_semantic.npy")
-    res, origin, size = meta["mesh_res"], np.array(meta["origin"]), np.array(meta["size_xy"], float)
-    base_png = twin.parent / "map_base.png"
-    out = Path(a.out) if a.out else ROOT / "outputs/fleet" / f"{cfg['name']}_{time.strftime('%y%m%d_%H%M%S')}"
-
-    # ---- who is in the fleet, and where do they go
+    if a.plan:
+        a.mode, a.routes = "file", a.plan
     if a.mode == "algorithm":
         sys.exit("[fleet] --mode algorithm is future work: it is reserved for the experiment algorithm.\n"
                  "        The interface kept for it is AlgorithmPolicy in scripts/run_fleet.py.")
+    saved, config, variant = None, a.config, a.variant
     if a.mode == "file":
         if not a.routes:
-            sys.exit("[fleet] --mode file needs --routes routes.json")
-        saved = json.loads(Path(a.routes).read_text())
+            sys.exit("[fleet] --mode file needs --routes plan.json (or use --plan plan.json)")
+        saved = FP.load_plan(a.routes)
+        if config is None and saved.get("config"):
+            config = str(ROOT / saved["config"])
+        elif config is None and saved.get("twin"):
+            config = str(ROOT / "configs" / f"{saved['twin']}.json")
+        if a.variant == "full" and saved.get("variant"):
+            variant = saved["variant"]
         spec = [dict(name=r["name"], type=r["type"], model=r["model"]) for r in saved["robots"]]
-        pts_of = {r["name"]: [tuple(p) for p in r["waypoints"]] for r in saved["robots"]}
     else:
-        spec = fleet_spec(a.ugv, a.uav, a.ugv_model, a.uav_model)
-        pts_of = None
+        spec = FP.fleet_spec(a.ugv, a.uav, a.ugv_model, a.uav_model)
     if not spec:
         sys.exit("[fleet] no robots: use --ugv N and / or --uav N")
-    colors = {r["name"]: S.FollowViewer.COLORS[i % len(S.FollowViewer.COLORS)] for i, r in enumerate(spec)}
+
+    # ---- the twin, and the planned route of every robot
+    world = FP.load_world(config, variant, need_dsm=any(r["type"] == "uav" for r in spec))
+    twin, cfg, meta, h = world["twin"], world["cfg"], world["meta"], world["h"]
+    sem, origin, size, base_png = world["sem"], world["origin"], world["size_xy"], world["base_png"]
+    out = Path(a.out) if a.out else ROOT / "outputs/fleet" / f"{cfg['name']}_{time.strftime('%y%m%d_%H%M%S')}"
+    colors = FP.colors_of(spec)
     print(f"[fleet] {cfg['name']}: " + ", ".join(f"{r['name']} ({r['model']})" for r in spec))
-    world = dict(h=h, sem=sem, res=res, origin=origin, size_xy=size, twin=twin, dsm=None,
-                 edits=nav.load_drivable_edits(twin.parent))
     print(f"[fleet] drivable area: {nav.describe_edits(world['edits'])}")
-    if any(r["type"] == "uav" for r in spec):
-        world["dsm"] = U.surface_model(h, U.structure_top(twin, h.shape, res), res)
-
-    built = {}
-
-    def build(r, pts):
-        """Plan the route of one robot. (ok, message, ground path for the picker)."""
-        try:
-            built[r["name"]] = (UGV if r["type"] == "ugv" else UAV)(r["name"], r["model"], pts, world, a)
-        except (ValueError, KeyError) as e:
-            msg = str(e)
-            m = re.search(r"point \(([-\d.]+), ([-\d.]+)\) is", msg)
-            if m and r["type"] == "ugv":                       # snap failure: say which click it was
-                k = int(np.argmin([np.hypot(p[0] - float(m.group(1)), p[1] - float(m.group(2))) for p in pts]))
-                what = "the start" if k == 0 else f"waypoint {k}"
-                msg = f"{what} is not on drivable ground" if k == 0 else f"{what} cannot be reached from the start (red / orange area)"
-            return False, f"{r['name']}: {msg}", None
-        ag = built[r["name"]]
-        print(f"[plan] {ag.name}: {len(pts)} waypoints, {ag.route_len:.1f} m", flush=True)
-        return True, "", ag.plan_xyz[:, :2]
-
-    reach = {}
-
-    def selectable(r, start):
-        """Cells a UGV can be sent to: drivable, and once its start is placed, connected to that start."""
-        if r["type"] != "ugv":
-            return None
-        if r["model"] not in reach:
-            rc = S.robot_config(r["model"])
-            coarse, cres = nav.coarse_mask(h, res, 0.5, max_slope_deg=a.max_slope,
-                                           robot_radius=rc["track"] * 0.5 + 0.35, blocked=sem != 0, edits=world["edits"])
-            lab, _ = ndimage.label(coarse, structure=np.ones((3, 3)))
-            near = ndimage.distance_transform_edt(~coarse, return_distances=False, return_indices=True)
-            reach[r["model"]] = (coarse, cres, lab, near)
-        coarse, cres, lab, near = reach[r["model"]]
-        if start is None:
-            return coarse, None
-        i = int(np.clip(start[1] / cres, 0, coarse.shape[0] - 1)); j = int(np.clip(start[0] / cres, 0, coarse.shape[1] - 1))
-        return coarse, lab == lab[near[0][i, j], near[1][i, j]]  # region of the drivable cell nearest to the start
-
-    if pts_of is None:
-        from umass_lidar.waypoint_ui import pick_routes
-        print("[fleet] waypoint_select: click the waypoints of each robot in the window, Enter = next robot", flush=True)
-        pts_of = pick_routes(base_png, size, spec, colors, validate=build, selectable=selectable)
-        if pts_of is None:
+    params = dict(max_slope=a.max_slope, agl=a.agl, clearance=a.clearance)
+    if saved is None:
+        entries = FP.pick_and_plan(spec, world, params)
+        if entries is None:
             sys.exit("[fleet] waypoint selection cancelled")
     else:
-        for r in spec:
-            ok, msg, _ = build(r, pts_of[r["name"]])
-            if not ok:
-                sys.exit(f"[plan] {msg}")
-    robots = [built[r["name"]] for r in spec]
-    starts = np.array([r.plan_xyz[0, :2] for r in robots])
-    for i in range(len(robots)):
-        for j in range(i):
-            if np.linalg.norm(starts[i] - starts[j]) < 2.0:
-                print(f"[fleet] WARNING: {robots[i].name} and {robots[j].name} start {np.linalg.norm(starts[i] - starts[j]):.1f} m apart")
+        try:
+            FP.check_plan(saved, world)
+        except ValueError as e:
+            sys.exit(f"[fleet] {a.routes}: {e}")
+        stored = [r for r in saved["robots"] if "path" in r and not a.replan]
+        if stored:
+            params = {**params, **saved.get("params", {})}         # what those paths were planned with
+            print(f"[fleet] {len(stored)} saved route(s) from {a.routes} driven as planned "
+                  f"(max_slope {params['max_slope']}, agl {params['agl']}, clearance {params['clearance']}); "
+                  f"--replan plans the waypoints again", flush=True)
+        entries = []
+        for r in saved["robots"]:
+            if "path" in r and not a.replan:
+                entries.append(r)
+                continue
+            try:
+                entries.append(FP.plan_robot(r, r["waypoints"], world, params))
+            except (ValueError, KeyError) as e:
+                sys.exit(f"[plan] {FP.failure_message(r, r['waypoints'], e)}")
+            print(f"[plan] {r['name']}: {len(r['waypoints'])} waypoints, {entries[-1]['route_len']:.1f} m", flush=True)
+    FP.start_warnings(entries)
+    robots = [(UGV if e["type"] == "ugv" else UAV)(e, world, a) for e in entries]
+    built = {r.name: r for r in robots}
 
     out.mkdir(parents=True, exist_ok=True)
-    (out / "routes.json").write_text(json.dumps(dict(
-        twin=cfg["name"], frame="local metres (x east, y north) from the twin origin", origin_utm=meta["origin"],
-        robots=[dict(r, waypoints=[list(map(float, p)) for p in pts_of[r["name"]]]) for r in spec]), indent=2))
-    draw_map(base_png, size, robots, colors, out / "plan.png")
-    print(f"[fleet] routes -> {out / 'routes.json'}", flush=True)
+    FP.save_plan(out / "plan.json", entries, world, params,
+                 note=f"saved by run_fleet.py ({'from ' + str(a.routes) if saved else 'waypoint window'})")
+    print(f"[fleet] plan -> {out / 'plan.json'} (run it again: python scripts/run_fleet.py --plan {out / 'plan.json'})", flush=True)
     if a.plan_only:
         return
 
@@ -474,18 +463,24 @@ def main():
 
     every, settle = int(round(1 / (sp.dt * FPS))), int(1.0 / sp.dt)
     hold_open = a.hold and viewer is not None
-    frame, k = 0, 0
+    frame, k, driven = 0, 0, None
     t0 = time.time()
-    while hold_open or (k < int(a.max_seconds / sp.dt) + settle and any(r.status == "running" for r in robots)):
+    while hold_open or (viewer is not None and viewer.manual) or (k < int(a.max_seconds / sp.dt) + settle and any(r.status == "running" for r in robots)):
         t = (k - settle) * sp.dt
         for r in robots:
             r.read()
         if k >= settle:
             cmds = policy.step(t, robots)
-            if viewer is not None and viewer.cur in built and built[viewer.cur].kind == "ugv":
-                man = viewer.teleop(built[viewer.cur].v_max)
-                if man is not None:
-                    cmds[viewer.cur] = man                     # T: manual drive of the followed UGV
+            now = viewer.cur if viewer is not None and viewer.manual and viewer.cur in built else None
+            if now != driven:                                  # T on / off, or the camera moved to another robot
+                if driven is not None:
+                    built[driven].release()
+                print(f"[fleet] manual control: {now or 'off'}" +
+                      (" (no robot followed: press 1..9)" if now is None and viewer is not None and viewer.manual else ""),
+                      flush=True)
+                driven = now
+            if driven is not None:
+                cmds[driven] = built[driven].manual(viewer.axes(), sp.dt)    # T: the followed robot
             for r in robots:
                 r.apply(cmds[r.name])
         else:
@@ -553,14 +548,14 @@ def main():
         f_.close()
     for w_ in ([writer] if writer else []) + list(chase_w.values()) + [w_ for ws in ego_w.values() for w_ in ws]:
         w_.close()
-    draw_map(base_png, size, robots, colors, out / "trajectories.png", key="traj")
+    FP.draw_map(base_png, size, robots, colors, out / "trajectories.png", key="traj")
     result = dict(success=all(r.status == "reached" for r in robots), mode=a.mode, twin=str(twin),
                   structure_collision=a.collision, time_s=frame / FPS, wall_s=round(time.time() - t0, 1), fps=FPS,
                   record_fps=a.record_fps if a.record else None,
                   origin_utm=meta["origin"], crs=cfg.get("crs"),
                   robots={r.name: dict(type=r.kind, model=r.model, status=r.status if r.status != "running" else "timeout",
                                        color_rgb=[round(c, 2) for c in colors[r.name]],
-                                       waypoints=[list(map(float, p)) for p in pts_of[r.name]],
+                                       waypoints=[list(map(float, p)) for p in r.route["waypoints"]],
                                        planned_length_m=r.route_len, travelled_m=r.dist,
                                        waypoint_reached_t=r.reached, goal_error_m=r.goal_error(),
                                        **(dict(contact_steps=r.contacts) if r.kind == "uav" else {})) for r in robots})

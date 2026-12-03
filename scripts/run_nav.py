@@ -31,30 +31,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from umass_lidar import nav, sim as S  # noqa: E402
+from umass_lidar.fleet_plan import plan_ground as plan  # noqa: E402,F401 (run_team.py imports it from here)
 from umass_lidar.viz import depth_vis, label, write_terrain_map  # noqa: E402
 
 FPS = 30
-
-
-def plan(h, res, sem, pts, rcfg, max_slope, rng, min_len=40.0, edits=None):
-    """edits: manual drivable-area corrections (nav.load_drivable_edits)."""
-    trav = dict(max_slope_deg=max_slope, robot_radius=rcfg["track"] * 0.5 + 0.35, blocked=sem != 0, edits=edits)
-    if pts is None:
-        path = nav.sample_route(h, res, rng, min_len=min_len, **trav)
-        return path, [tuple(path[0]), tuple(path[-1])], [len(path) - 1]
-    snap = nav.snap_points(h, res, pts, clearance=1.0, **trav)
-    for p, (q, d) in zip(pts, snap):
-        if d > 0:
-            print(f"[plan] waypoint {np.round(p, 1)} snapped {d:.1f} m to drivable {np.round(q, 1)}")
-    wps = [q for q, _ in snap]
-    legs, ends = [], []
-    for a, b in zip(wps[:-1], wps[1:]):
-        leg = nav.plan_path(h, res, a, b, **trav)
-        if leg is None:
-            raise ValueError(f"no drivable path {np.round(a, 1)} -> {np.round(b, 1)}")
-        legs.append(leg if not legs else leg[1:])
-        ends.append(sum(len(l) for l in legs) - 1)
-    return np.concatenate(legs), wps, ends
 
 
 def main():

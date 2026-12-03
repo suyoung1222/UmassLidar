@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import sys
 from pathlib import Path
@@ -11,27 +10,9 @@ import numpy as np
 from isaacgym import gymapi
 
 from .mesh import load_glb_zup
+from .sim_assets import FLEET_COLORS, load_terrain_data, resolve_twin, robot_config  # noqa: F401 (re-exported)
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def resolve_twin(config=None, variant="full"):
-    """(twin_dir, cfg) for a session config; the twin must have been built with
-    scripts/build_twin.py in the processing env."""
-    path = Path(config or ROOT / "configs/blue_wall.json")
-    cfg = json.loads(path.read_text())
-    twin = ROOT / "assets/twin" / cfg["name"] / variant
-    if not (twin / "twin_visual.urdf").exists():
-        raise FileNotFoundError(
-            f"{twin} not built. Run (processing env):  python scripts/build_twin.py --config {path}")
-    return twin, cfg
-
-
-def load_terrain_data(prefix):
-    prefix = Path(prefix)
-    meta = json.loads(prefix.with_suffix(".json").read_text())
-    h = np.load(str(prefix) + "_height.npy")
-    return meta, h
 
 
 def make_sim(dt=1 / 120):
@@ -202,14 +183,6 @@ def add_twin(gym, sim, twin_dir, meta, structure_collision="mesh"):
     return env, actor
 
 
-def robot_config(name):
-    reg = json.loads((ROOT / "assets/robots/robots.json").read_text())
-    if name not in reg:
-        raise KeyError(f"robot '{name}' not prepared; run scripts/prepare_robots.py "
-                       f"(available: {list(reg)})")
-    return reg[name]
-
-
 class WheeledRobot:
     """Skid-steer robot actor driven by (v, w) commands."""
 
@@ -283,8 +256,7 @@ class FollowViewer:
     shifted so they still project onto the true ground position, so canopies never hide them."""
 
     TOP = "top"
-    COLORS = [(1.0, 0.15, 0.15), (0.0, 0.85, 1.0), (1.0, 0.85, 0.0), (1.0, 0.2, 1.0), (0.2, 1.0, 0.2),
-              (1.0, 0.55, 0.0), (0.45, 0.45, 1.0), (1.0, 1.0, 1.0), (0.0, 0.9, 0.6)]
+    COLORS = FLEET_COLORS
 
     def __init__(self, gym, sim, env, targets, follow=None, overview=None, colors=None):
         self.gym, self.sim, self.env = gym, sim, env
@@ -311,7 +283,7 @@ class FollowViewer:
         print("[viewer] keys: " + "  ".join(f"{i + 1}=follow {n}" for i, n in enumerate(self.names)) +
               ("  M=top view (whole map)" if overview else "") +
               "  0=free camera  LEFT/RIGHT=orbit  UP/DOWN=zoom  N=trails on/off  P=pause  "
-              "T=manual drive (I/K/J/L)", flush=True)
+              "T=manual drive of the followed robot (I/K/J/L, UAV also U/O Y/H)", flush=True)
 
     def _events(self):
         for e in self.gym.query_viewer_action_events(self.viewer):
@@ -322,7 +294,7 @@ class FollowViewer:
                 continue
             if e.action == "teleop":
                 self.manual = not self.manual
-                print(f"[viewer] manual drive {'ON (I/K forward/back, J/L turn)' if self.manual else 'OFF'}", flush=True)
+                print(f"[viewer] manual drive {'ON (I/K forward/back, J/L turn, UAV: U/O strafe, Y/H up/down, =/- speed)' if self.manual else 'OFF'}", flush=True)
             elif e.action.startswith("follow"):
                 self.cur, self.cam_yaw, self.orbit = self.names[int(e.action[6:])], None, 0.0
             elif e.action == "free":

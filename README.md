@@ -117,7 +117,8 @@ python scripts/las_overview.py --las ~/Desktop/Airborne.las --out data/overview
 ```
 ```bash
 # draw a rectangle (or a polygon) on the map and crop that area to a LAS
-python scripts/select_region.py --name pond --polygon
+export name="pond"
+python scripts/select_region.py --name "$name" --polygon
 ```
 
 - Controls: left drag = rectangle (drag a corner to edit), scroll = zoom, right drag = pan, `Enter` = crop, `Esc` = cancel.
@@ -136,9 +137,9 @@ python scripts/select_region.py --name pond --polygon
 
 ```bash
 conda activate umasstwin
-python scripts/build_twin_site.py --las data/sites/pond.las      # library 9.9 ha: a few minutes
-python scripts/build_collision.py --config configs/pond.json                # mesh collision for buildings / trees / cars (tens of seconds, also the reference for voxel)
-python scripts/build_collision.py --config configs/pond.json --mode voxel   # voxel collision = recommended default (about 2 min, section 6)
+python scripts/build_twin_site.py --las "data/sites/${name}.las"                
+python scripts/build_collision.py --config "configs/${name}.json"               
+python scripts/build_collision.py --config "configs/${name}.json" --mode voxel  
 ```
 
 
@@ -205,7 +206,7 @@ In the sim the collision follows the planner, so a robot is not stopped by thing
 
 ```bash
 conda activate umasstwin
-python scripts/edit_drivable.py --config configs/pond.json
+python scripts/edit_drivable.py --config configs/${name}.json
 ```
 
 | Input | Action |
@@ -242,6 +243,7 @@ with it, a 286 m route that a Warthog drove to the end in the sim with both `--c
 (goal error 0.39 m). Before the structure-collision cleanup the same drive stopped after 126 m on open paving at (236, 172),
 against low fragments that the semantic grid called ground. The earlier 2 UGV + 2 UAV test routes still reach their goals.
 
+
 ## 4b. teleoperation (single UAV or single UGV)
 `scripts/run_teleop.py` puts one robot in a twin and lets you drive or fly it with the keyboard. Select the robot type with
 `--platform ugv` (Warthog) or `--platform uav` (Starling 2 Max). The views are the same as in `run_fleet.py`
@@ -250,9 +252,9 @@ against low fragments that the semantic grid called ground. The earlier 2 UGV + 
 ```bash
 conda activate umasstwin
 # drive a Warthog: click the start on the map, press Enter, then the sim opens
-python scripts/run_teleop.py --config configs/pond.json --platform ugv --collision voxel
+python scripts/run_teleop.py --config configs/${name}.json --platform ugv --collision voxel
 # fly a Starling from a given start (local metres), no map window
-python scripts/run_teleop.py --config configs/pond.json --platform uav --start 340 450 --collision voxel
+python scripts/run_teleop.py --config configs/${name}.json --platform uav --start 340 450 --collision voxel
 ```
 
 **Start.** Without `--start X Y` a window shows the twin's top view: click where the robot starts and press `Enter`
@@ -290,8 +292,38 @@ waypoints, watched live with every robot's trajectory drawn in its own colour.
 ```bash
 conda activate umasstwin
 # 2 Warthogs + 1 Starling in the pond twin: pick the waypoints on the map, then the sim opens
-python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1 --speed 3 --collision voxel
+python scripts/run_fleet.py --config configs/${name}.json --ugv 2 --uav 1 --speed 3 --collision voxel
 ```
+
+**Plan first, run later (`plan_fleet.py` → `run_fleet.py --plan`).** Planning can be split off from the sim: `scripts/plan_fleet.py`
+picks / scripts the waypoints, runs the A* (UGV) and flight-altitude (UAV) planning, and saves everything to one `plan.json`
+(+ `plan.png`). It does not import Isaac Gym (no `LD_LIBRARY_PATH`, no GPU). `run_fleet.py --plan plan.json` then drives exactly
+those saved paths (no A* at run time; `--config` defaults to the plan's twin).
+
+```bash
+# window: click the waypoints of 3 UGVs + 5 UAVs, save -> plans/env1/route_a/plan.json + plan.png
+python scripts/plan_fleet.py --config configs/env1.json --ugv 3 --uav 5 --out plans/env1/route_a
+# scripted, no window: NAME x0 y0 x1 y1 ... per robot (local metres as on map.png, or --utm)
+python scripts/plan_fleet.py --config configs/env1.json --out plans/env1/route_b \
+    --robot ugv1 447.8 488.2 686.8 514.8 --robot uav1 978.8 341.8 892.2 773.8
+# plan the waypoints of a saved plan / routes.json again (after drivable-area edits, other --max-slope / --agl / --clearance)
+python scripts/plan_fleet.py --from plans/env1/route_a/plan.json --max-slope 10 --out plans/env1/route_a_slope10
+
+python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --headless --max-seconds 3600
+python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --replan     # same waypoints, planned again at run time
+```
+
+- `plan.json` (format in `umass_lidar/fleet_plan.py`): twin name, config, origin, planning parameters, and per robot the
+  waypoints as given, the snapped waypoints (UGV), the planned `path` (UGV: A* xy; UAV: xyz flight polyline), the waypoint
+  indices on it (`ends`), leg altitudes (UAV) and route length. `run_fleet.py` refuses a plan of another twin or another origin.
+- Every `run_fleet.py` run also writes the `plan.json` it drove into its `--out`, so a run can be repeated with `--plan <out>/plan.json`.
+  Older `routes.json` files (waypoints only) still load with `--mode file --routes` / `--plan`; they are planned on load.
+- From code (e.g. routes generated by an experiment script): `FP.load_world(config)`, `FP.plan_fleet(spec, {name: waypoints}, world)`,
+  `FP.save_plan(path, entries, world)` with `from umass_lidar import fleet_plan as FP`.
+- With `--plan`, `--max-slope` / `--agl` / `--clearance` are ignored for robots that have a saved path (the plan's own values are
+  kept in `plan.json`); they apply with `--replan` or to waypoint-only entries.
+- env1 (1079 × 1029 m), 3 Warthogs + 5 Starlings with 3 waypoints each (UGV 3.9 km + UAV 3.9 km): planning 25 s; with `--plan`,
+  `--collision mesh --headless` and no recording, loading took about 2.5 min (peak RAM about 40 GB) and 60 s of sim took 31 s of wall time.
 
 **Settings.** `--ugv N` and `--uav N` set how many of each (default 1 and 1; 0 is allowed). The robots are named
 `ugv1, ugv2, ..., uav1, ...`. The models are always Warthog and Starling unless `--ugv-model` / `--uav-model` say otherwise.
@@ -301,7 +333,7 @@ python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1 --speed 3
 | Mode | What happens |
 |---|---|
 | `waypoint_select` (default) | A window shows the twin's top view. Click the waypoints of each robot in turn, then the Isaac Gym sim starts with those routes. |
-| `file` | Skips the window and reads the routes from `--routes routes.json`. Every run writes its `routes.json` into the output folder, so any run can be repeated. |
+| `file` | Skips the window and reads the routes from `--routes plan.json` (same as `--plan plan.json`). Saved paths are driven as they are; waypoint-only entries (old `routes.json`) are planned on load; `--replan` plans everything again. Every run writes its `plan.json` into the output folder, so any run can be repeated. |
 | `algorithm` | **Future work.** Reserved for the experiment algorithm that will drive the robots instead of fixed waypoints. It currently stops with a message. The interface kept for it is `AlgorithmPolicy` in `run_fleet.py`: `reset(world, robots)` and `step(t, robots) -> {name: command}` with a UGV command `(v, w)` and a UAV command `(velocity xyz, yaw)`; the waypoint follower is the same kind of object (`WaypointPolicy`). |
 
 **Waypoint window.**
@@ -337,18 +369,19 @@ python scripts/run_fleet.py --config configs/pond.json --ugv 2 --uav 1 --speed 3
 | `0` | free camera (normal Isaac Gym mouse / WASD control) |
 | `N` | trajectories on / off |
 | `←` `→` / `↑` `↓` | orbit by 15° / zoom |
-| `T` | manual drive of the followed UGV on / off (`I` `K` forward / back, `J` `L` turn) |
+| `T` | manual control of the robot you are following on / off. UGV: `I` `K` forward / back, `J` `L` turn. UAV: also `U` `O` strafe left / right, `Y` `H` up / down. `=` / `-` speed |
 | `P` | pause |
 
 - Each robot's travelled path is drawn as a line in its own colour in every view. In the top view the lines are drawn above
   the buildings and trees, so they are never hidden, and a ring marks each robot's current position.
 - `--hold` keeps the window open after every robot has finished. `--headless` runs without a window.
+- Manual control follows the camera: with `T` on, `1` … `9` hands the keys to that robot. The robot you leave stops (UGV) or hovers where you left it (UAV, once its mission is done; during the mission it goes back to its route). A typical use is `--hold`: let the mission finish, then press `T` and drive the robots one by one. The session also stays open while `T` is on, even without `--hold`. The terminal prints `[fleet] manual control: <robot>` on each change.
 
 **Output** (`--out`, default `outputs/fleet/<twin>_<time>/`):
 
 | File | Content |
 |---|---|
-| `routes.json` | robots and their waypoints (local metres); replay with `--mode file --routes` |
+| `plan.json` | robots, waypoints and the planned paths (local metres); replay with `--plan` |
 | `plan.png` | planned routes on the map |
 | `trajectories.png` | travelled paths on the map, one colour per robot |
 | `trajectory_<robot>.csv` | per frame (30 Hz): pose, yaw, UTM, target waypoint |
@@ -375,8 +408,9 @@ within a median of 2 cm (95–100 % within 0.2 m), and depth edges coincide with
   took 53 s, and each robot wrote about 0.37 MB per RGB-D frame (JPEG + 16-bit PNG), i.e. about 220 MB per robot per minute.
 - The D455 depth range is 0.52–20 m. A Starling cruising higher than 20 m above the ground gets frames with no depth (`valid_depth` = 0).
 
+- Nicer-looking videos and stills of a finished run (point cloud instead of the twin meshes): section 4h, `render_replay.py`.
 - Other options: `--speed` (UGV, default 1 m/s; the Warthog runs here used 3), `--uav-speed` (default 3 m/s), `--agl`, `--clearance`,
-  `--collision {mesh,voxel,none}` (section 6), `--max-seconds` (default 900), `--plan-only` (stop after `plan.png`).
+  `--collision {mesh,voxel,none}` (section 6), `--max-seconds` (default 900; a 1 km route at 1 m/s needs more), `--plan-only` (stop after `plan.json` / `plan.png`).
 - Robots collide with each other. Routes are planned per robot with no coordination, so crossing routes can bump.
 - Loading the pond twin takes 1–2 minutes and about 33 GB of RAM before the window responds.
 
@@ -391,10 +425,58 @@ within a median of 2 cm (95–100 % within 0.2 m), and depth edges coincide with
 
 The scripts below are the earlier single-purpose experiments. They still work and record more camera views.
 
+## 4c. (PostProcess) Presentation videos with a point-cloud renderer (`render_replay.py`)
+
+The Isaac Gym view shows the twin's meshes, and the parts of them that no photo saw are filled with a median material colour
+(on pond: 35 % ortho texels, 13–16 % point colours, 24 % material fill, 24 % no data), so walls and tree crowns look grey and flat.
+A Potree view of the same point cloud looks better because it only draws what was measured.
+`render_replay.py` does that for a finished run: it reads the poses the sim logged and re-renders the run from the coloured point cloud.
+The simulation, the robots' physics and their own camera images are unchanged; this is only for looking at and presenting runs.
+
+```bash
+# any run_fleet output folder; videos go to <run>/replay/
+python scripts/render_replay.py outputs/fleet/pond_261128_131434
+# stills of every view at trajectory frames 300 and 900 (frame column of trajectory_<robot>.csv, 30 Hz)
+python scripts/render_replay.py outputs/fleet/pond_261128_131434 --frames 300 900
+# an extra fixed camera (eye xyz, target xyz in local metres), e.g. all robots together at the start
+python scripts/render_replay.py outputs/fleet/pond_261128_131434 --camera 130 80 25  143 97 0 --frames 30
+```
+
+| Output | Content |
+|---|---|
+| `topview.mp4` | whole map from above with the trajectories and robot markers |
+| `<robot>_chase.mp4` | third-person view behind each robot (UGV 12 m, UAV 5 m, 25° above the horizon; `--chase-dist`, `--chase-dist-uav`, `--chase-pitch`) |
+| `<robot>_ego.mp4` | the robot's D455 view from `cameras.csv` / `intrinsics.json`, only for runs recorded with `--record-ego` / `--record-all` |
+| `custom.mp4` | with `--camera` |
+| `<view>_<frame>.png` | with `--frames`, instead of the videos |
+
+How it draws (`umass_lidar/splat_render.py`, OpenGL through EGL, no window needed):
+- **Points**: every point is a round splat whose size follows the distance (`--point-size`, default 0.2 m; pond's points are ~0.1 m apart).
+  Overlapping splats are blended (Potree's "high quality" mode: a depth pass pushed back by the splat radius, then a weighted average),
+  so close surfaces look continuous instead of like discs.
+- **Eye-dome lighting** (`--edl`): outlines and depth cues from depth differences, as in Potree. Steps under about 2 % of the distance are
+  ignored, and the ground and robot meshes do not shade themselves, so smooth surfaces get no outlines.
+- **Ground**: the twin's ground tiles (`g_*.glb`, ~3 cm photo texels on pond) replace the points within 0.3 m of the bare ground,
+  because the texture is sharper than ground points seen from close by. Their 0.6 m collision stubs are lowered to the bare ground,
+  since the points already show the obstacles. `--keep-ground-points` / `--no-ground` turn this off.
+- **Robots**: the URDF visual meshes (Warthog, Starling) at the logged poses, in the same depth buffer as the points, so trees and robots hide each other.
+- Sky gradient and a light haze (`--fog`, default 1500 m) in the chase / ego / custom views; 2× supersampling (`--ss`).
+
+**Checked (pond, 20 s run with 2 Warthogs + 1 Starling recorded with `--record-all`):** loading takes about 13 s
+(30.7 M points, 14.7 M of them replaced by the ground tiles, 36 ground textures) and 5.2 GB of RAM. Rendering the top view and
+3 chase views at 1920×1080, 30 fps, plus 3 ego views at 10 fps took 35 s, i.e. faster than the sim itself. The point cloud lines up with
+the twin to 7 mm (median height of the points over the bare-ground grid).
+
+Limits:
+- The point cloud comes from 122 m aerial photos, so it looks best from above or a raised chase camera. At robot height
+  (ego view) trees become blobs of splats and walls have holes; the ground stays sharp.
+- Tree shadows are part of the ortho photo and do not move with the light.
+- Videos are written with `--quality 6` (about 12 Mbit/s for a chase view); higher values give very large files.
+
 --- below is modyfying.
 
-## 4d. Single UGV (`run_nav.py`)
-
+## 4e. ETC 
+### Single UGV (`run_nav.py`)
 ```bash
 conda activate umasstwin
 # structure collision: voxel (recommended default, collision with holes filled, structure_collision_voxel.npz)
@@ -412,7 +494,7 @@ python scripts/run_nav.py --config configs/library.json --waypoints 150 140 190 
 
 - Waypoints are local m read from `assets/twin/library/map.png` (the first point is the start). `--plan-only` lets you check the path first.
 
-## 4e. Single UAV (`run_uav.py`)
+### Single UAV (`run_uav.py`)
 
 ```bash
 conda activate umasstwin
@@ -442,7 +524,7 @@ python scripts/run_uav.py --waypoints 104 171 130 171 --agl 1.5 --clearance -100
 **Verification (`outputs/uav/run_000`, blue_wall, `--uav quad`)**: all 3 waypoints reached (takeoff 4.1 s, 12.0 / 22.0 / 28.6 s), planned 60.8 m / flown 60.7 m,
 goal error 0.11 m, maximum path deviation 0.29 m, 857 frames, 77% valid depth pixels.
 
-## 4f. One UGV + one UAV on the same path (`run_team.py`)
+### One UGV + one UAV on the same path (`run_team.py`)
 
 ```bash
 conda activate umasstwin
@@ -460,7 +542,7 @@ python scripts/run_team.py --config configs/blue_wall_aerial.json --waypoints 95
 - Output: `combined.mp4` (map seen from above + third person + D455 RGB/depth of both robots), `topview.mp4`, `chase.mp4`,
   `ugv_rgb/depth.mp4`, `uav_rgb/depth.mp4`, `depth_ugv/`, `depth_uav/`, `trajectory_ugv.csv`, `trajectory_uav.csv`, `result.json`.
 
-## 4g. Robot details and the live viewer
+### Robot details and the live viewer
 
 The default UGV is the **Clearpath Warthog** and the default UAV is the **ModalAI Starling 2 Max**
 (`--robot warthog`, `--uav starling`). The older results in this README (LIMO, 1 kg generic quad) were produced
@@ -863,8 +945,9 @@ When one is resolved, the item moves into the results of the sections above.
 6. **Snow and transient objects.** It was captured in March, so snow is in the texture and terrain. Whether to remove it or match the season.
 7. **Structure collision.** Currently only the 0.6 m stubs collide. A tall robot or a manipulator would need a 3D collision mesh.
 8. **D455 mount position and angle on the real LIMO.** Currently assumed (0.10, 0, 0.13) m from base, pitch 0°.
-9. **A more realistic ego view.** Isaac Gym has no PBR, shadows or reflections. Whether to attach an external renderer using the recorded camera poses
-   (e.g. Gaussian splatting initialized with LiDAR depth) or move to Isaac Sim.
+9. **A more realistic ego view.** Isaac Gym has no PBR, shadows or reflections. For presentation, runs are now re-rendered from the
+   point cloud with the logged poses (`render_replay.py`, section 4h). Still open: whether the robots' own camera needs a better image
+   (e.g. Gaussian splatting initialized with LiDAR depth, through the same pose → image replay) or a move to Isaac Sim.
 10. **D455 sensor model.** Depth is ideal (no stereo noise, holes or IR pattern). Whether a noise model is needed.
 11. **Remaining data.** The `03-04` sessions and the raw `.scan` were not used. Whether they are needed.
 
@@ -950,6 +1033,7 @@ scripts/
   edit_drivable.py          speckle filter + hand-drawn allow / block polygons over the automatic drivable area
   run_teleop.py             keyboard teleoperation of one UGV or one UAV (Isaac Gym)
   run_fleet.py              main experiment: N UGVs + M UAVs, waypoint picking on the map, live trajectories (Isaac Gym)
+  render_replay.py          re-render a run_fleet run from the coloured point cloud (Potree-like splats + EDL) for presentation
   run_nav.py                UGV waypoint navigation + three-view recording (Isaac Gym)
   run_uav.py                UAV (Starling / quad) waypoint flight + RGB-D recording (Isaac Gym)
   run_team.py               UGV + UAV running together (same A* path) + RGB-D recording of both robots (Isaac Gym)
@@ -971,6 +1055,7 @@ umass_lidar/
   nav.py                    traversability, A*, pure pursuit
   waypoint_ui.py            waypoint picking window on the top-view map (used by run_fleet.py)
   map_view.py               mouse-wheel zoom / drag pan / full-resolution crop for the top-view map windows
+  splat_render.py           headless OpenGL (EGL) point-splat renderer with eye-dome lighting, ground tiles and URDF robot meshes
   uav.py                    quadrotor URDF, rotor dynamics, geometric controller, 3D flight path
   sim.py, sim_assets.py     Isaac Gym helpers (twin loading, lighting, robot, camera)
   viz.py, mesh.py, io.py    map drawing, 2.5D mesh, I/O for the auxiliary tools

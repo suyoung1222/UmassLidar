@@ -1,0 +1,35 @@
+{
+  "name": "natural",
+  "source": "las",
+  "las": "/home/suyoung/Documents/Git/UmassLidar/data/sites/natural.las",
+  "bbox_utm": [
+    703505.39,
+    4695801.67,
+    704001.61,
+    4696177.78
+  ],
+  "crs": "UTM 18N as in the source LAS",
+  "polygon_utm": [
+    [
+      704001.61,
+      4695863.83
+    ],
+    [
+      703972.11,
+      4696177.78
+    ],
+    [
+      703505.39,
+      4696090.87
+    ],
+    [
+      703554.9,
+      4695801.67
+    ]
+  ],
+  "origin": [
+    703505.39,
+    4695801.67,
+    65.4312137281961
+  ]
+}

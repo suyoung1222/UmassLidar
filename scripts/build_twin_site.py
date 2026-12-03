@@ -18,6 +18,7 @@ Stages (cached under data/<name>/; --redo <stage>):
 """
 import argparse
 import json
+import os
 import sys
 import time
 from multiprocessing import Pool
@@ -39,6 +40,22 @@ TILE = 20.0
 SRC_NAMES = ["none", "ortho", "point_rgb", "material", "no_data", "point_rgb_lowfreq"]
 # EE2023 campus survey deliverable: used automatically when it exists (--no-ortho or "ortho": false to skip)
 ORTHO_DEFAULT = Path("~/mydata/worldmodel/rss2027/EE2023/AllCampus_Spring2023_Edits_v3/Ortho Tiles").expanduser()
+
+
+def limit_threads(n):
+    """Pool initializer: cap the BLAS / OpenMP threads of a bake worker to n.
+
+    Without it every worker opens one thread per core (Open3D Poisson, OpenBLAS), so 8 workers on 32 cores
+    run ~280 threads that mostly wait on each other. Open3D is imported inside the worker, so the env
+    variable reaches its OpenMP runtime; threadpoolctl caps the libraries the parent already loaded.
+    """
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[k] = str(n)
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(n)
+    except ImportError:
+        pass
 
 
 def load_config(a):
@@ -221,6 +238,9 @@ def main():
     ap.add_argument("--ortho", default=None, help="folder of orthomosaic GeoTIFF tiles (EPSG:2249); "
                     "default: the config's \"ortho\", else the EE2023 deliverable if it is on this machine")
     ap.add_argument("--no-ortho", action="store_true", help="colour the ground from the points only")
+    ap.add_argument("--ortho-res", type=float, default=0.03,
+                    help="orthomosaic resampling (m); sites wider than ~980 m need >= 0.033 (OpenCV remap limit "
+                         "32767 px), and it sets the RAM peak of the ortho stage. Changing it needs --redo ortho bake")
     ap.add_argument("--struct-texel", type=float, default=0.05)
     ap.add_argument("--smooth", type=float, default=0.07, help="point colour splat sigma (m)")
     ap.add_argument("--fill", type=float, default=0.6, help="sigma (m) of the colour that fills ground holes")
@@ -229,6 +249,8 @@ def main():
     ap.add_argument("--min-h", type=float, default=0.4, help="height above ground meshed in 3D")
     ap.add_argument("--max-faces", type=int, default=40000, help="faces per 20 m structure tile")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--threads", type=int, default=None,
+                    help="BLAS/OpenMP threads per bake worker (default: CPU cores / workers)")
     ap.add_argument("--no-structure", action="store_true")
     a = ap.parse_args()
     if not (a.las or a.config):
@@ -267,11 +289,11 @@ def main():
         odir = str(ORTHO_DEFAULT)
     if a.no_ortho or odir is False:
         odir = None
-    a.tex_res = a.tex_res or (0.03 if odir else 0.05)
+    a.tex_res = a.tex_res or (a.ortho_res if odir else 0.05)
     opath = None
     if odir:
         from umass_lidar.ortho import OrthoTiles
-        ores = 0.03
+        ores = a.ortho_res
         opath, ovalid = cache / "ortho.npy", cache / "ortho_valid.npy"
         if "ortho" in a.redo or not opath.exists():
             orgb, ook = OrthoTiles(odir).render(meta["origin"][:2], meta["size_xy"], ores)
@@ -299,7 +321,9 @@ def main():
         print(f"[site] bake: {len(todo_g)} ground + {len(todo_s)} structure tiles, {time.time()-t0:.0f}s", flush=True)
         for n, _ in todo_s:                               # stale meshes must not survive a failed rebake
             (bake / f"{n}_mesh.npz").unlink(missing_ok=True)
-        with Pool(a.workers, maxtasksperchild=1) as pool:
+        nthr = a.threads or max(1, (os.cpu_count() or 1) // a.workers)
+        print(f"[site] bake: {a.workers} workers x {nthr} threads", flush=True)
+        with Pool(a.workers, initializer=limit_threads, initargs=(nthr,), maxtasksperchild=1) as pool:
             for fn, jobs in ((bake_ground, todo_g), (bake_structure, todo_s)):
                 res_ = [(j[0], pool.apply_async(fn, (j,))) for j in jobs]
                 for n, r in res_:
@@ -321,7 +345,7 @@ def main():
 
     # ---- export
     ejobs = [(n, "ground") for n, _ in gjobs] + [(n, "structure") for n, _ in sjobs if (bake / f"{n}_mesh.npz").exists()]
-    with Pool(a.workers) as pool:
+    with Pool(a.workers, initializer=limit_threads, initargs=(a.threads or max(1, (os.cpu_count() or 1) // a.workers),)) as pool:
         done = pool.map(BT.export_tile, ejobs)
     from umass_lidar.sim_assets import write_visual_urdf
     texture.write_sky(twin / "sky.glb", [sx / 2, sy / 2, 0.0])

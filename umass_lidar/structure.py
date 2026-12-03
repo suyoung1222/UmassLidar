@@ -10,6 +10,7 @@ look right from a robot camera:
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -92,7 +93,8 @@ def reconstruct_tile(pts, sensor, bounds, depth=9, trim_q=0.12, max_faces=60000,
         return None
     with o3d.utility.VerbosityContextManager(o3d.utility.VerbosityLevel.Error):
         mesh, dens = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-            pc, depth=depth, scale=1.05, linear_fit=True)
+            pc, depth=depth, scale=1.05, linear_fit=True,
+            n_threads=int(os.environ.get("OMP_NUM_THREADS", "-1")))   # build_twin_site.py caps it per worker
     dens = np.asarray(dens)
     mesh.remove_vertices_by_mask(dens < np.quantile(dens, trim_q))
     # keep only surface close to actual points (Poisson closes holes with bubbles)
