@@ -2,19 +2,19 @@
 
     conda activate umasstwin
 
-    # 1) click the waypoints of 3 UGVs and 5 UAVs on the map -> plans/env1/route_a/plan.json + plan.png
-    python scripts/plan_fleet.py --config configs/env1.json --ugv 3 --uav 5 --out plans/env1/route_a
+    # 1) click the waypoints of 3 UGVs and 5 UAVs on the map -> plans/campus/route_a/plan.json + plan.png
+    python scripts/plan_fleet.py --config configs/campus.json --ugv 3 --uav 5 --out plans/campus/route_a
 
     # 2) scripted waypoints, no window (repeat --robot; type and model from the name / --ugv-model, --uav-model)
-    python scripts/plan_fleet.py --config configs/env1.json --out plans/env1/route_b \
+    python scripts/plan_fleet.py --config configs/campus.json --out plans/campus/route_b \
         --robot ugv1 400 300 520 410 --robot uav1 400 310 700 650
 
     # 3) re-plan the waypoints of an existing plan.json / routes.json (e.g. after editing the drivable area
     #    or changing --max-slope / --agl), or open them in the window to edit them (--edit)
-    python scripts/plan_fleet.py --config configs/env1.json --from plans/env1/route_a/plan.json --out plans/env1/route_a2
+    python scripts/plan_fleet.py --config configs/campus.json --from plans/campus/route_a/plan.json --out plans/campus/route_a2
 
     # then
-    python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --headless
+    python scripts/run_fleet.py --plan plans/campus/route_a/plan.json --headless
 
 What is saved (plan.json, format in umass_lidar/fleet_plan.py): the robots, their waypoints, and the planned
 route of each one: the A* ground path for a UGV, the 3D flight polyline for a UAV. run_fleet.py --plan drives

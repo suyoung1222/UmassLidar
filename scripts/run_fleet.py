@@ -7,7 +7,7 @@
 
     # 2) run routes planned beforehand with scripts/plan_fleet.py, or replay an earlier run (plan.json is
     #    written into every --out): the saved A* / flight paths are driven as they are
-    python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --headless
+    python scripts/run_fleet.py --plan plans/campus/route_a/plan.json --headless
     python scripts/run_fleet.py --plan outputs/fleet/<run>/plan.json
 
 Modes (--mode):

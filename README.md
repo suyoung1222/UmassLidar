@@ -301,16 +301,16 @@ picks / scripts the waypoints, runs the A* (UGV) and flight-altitude (UAV) plann
 those saved paths (no A* at run time; `--config` defaults to the plan's twin).
 
 ```bash
-# window: click the waypoints of 3 UGVs + 5 UAVs, save -> plans/env1/route_a/plan.json + plan.png
-python scripts/plan_fleet.py --config configs/env1.json --ugv 3 --uav 5 --out plans/env1/route_a
+# window: click the waypoints of 3 UGVs + 5 UAVs, save -> plans/campus/route_a/plan.json + plan.png
+python scripts/plan_fleet.py --config configs/campus.json --ugv 3 --uav 5 --out plans/campus/route_a
 # scripted, no window: NAME x0 y0 x1 y1 ... per robot (local metres as on map.png, or --utm)
-python scripts/plan_fleet.py --config configs/env1.json --out plans/env1/route_b \
+python scripts/plan_fleet.py --config configs/campus.json --out plans/campus/route_b \
     --robot ugv1 447.8 488.2 686.8 514.8 --robot uav1 978.8 341.8 892.2 773.8
 # plan the waypoints of a saved plan / routes.json again (after drivable-area edits, other --max-slope / --agl / --clearance)
-python scripts/plan_fleet.py --from plans/env1/route_a/plan.json --max-slope 10 --out plans/env1/route_a_slope10
+python scripts/plan_fleet.py --from plans/campus/route_a/plan.json --max-slope 10 --out plans/campus/route_a_slope10
 
-python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --headless --max-seconds 3600
-python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --replan     # same waypoints, planned again at run time
+python scripts/run_fleet.py --plan plans/campus/route_a/plan.json --headless --max-seconds 3600
+python scripts/run_fleet.py --plan plans/campus/route_a/plan.json --replan     # same waypoints, planned again at run time
 ```
 
 - `plan.json` (format in `umass_lidar/fleet_plan.py`): twin name, config, origin, planning parameters, and per robot the
@@ -322,7 +322,7 @@ python scripts/run_fleet.py --plan plans/env1/route_a/plan.json --replan     # s
   `FP.save_plan(path, entries, world)` with `from umass_lidar import fleet_plan as FP`.
 - With `--plan`, `--max-slope` / `--agl` / `--clearance` are ignored for robots that have a saved path (the plan's own values are
   kept in `plan.json`); they apply with `--replan` or to waypoint-only entries.
-- env1 (1079 × 1029 m), 3 Warthogs + 5 Starlings with 3 waypoints each (UGV 3.9 km + UAV 3.9 km): planning 25 s; with `--plan`,
+- campus (1079 × 1029 m), 3 Warthogs + 5 Starlings with 3 waypoints each (UGV 3.9 km + UAV 3.9 km): planning 25 s; with `--plan`,
   `--collision mesh --headless` and no recording, loading took about 2.5 min (peak RAM about 40 GB) and 60 s of sim took 31 s of wall time.
 
 **Settings.** `--ugv N` and `--uav N` set how many of each (default 1 and 1; 0 is allowed). The robots are named

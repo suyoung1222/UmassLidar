@@ -1,7 +1,7 @@
 {
-  "name": "env1",
+  "name": "campus",
   "source": "las",
-  "las": "/home/suyoung/Documents/Git/UmassLidar/data/sites/env1.las",
+  "las": "/home/suyoung/Documents/Git/UmassLidar/data/sites/campus.las",
   "bbox_utm": [
     703050.05,
     4695398.86,
