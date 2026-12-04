@@ -147,18 +147,20 @@ def drop_low_clutter(V, F, twin_root, meta, below_m=2.0, keep_margin_m=0.5):
     return F[~drop]
 
 
-def add_twin(gym, sim, twin_dir, meta, structure_collision="mesh"):
+def add_twin(gym, sim, twin_dir, meta, structure_collision="mesh", collision=True):
     """Collision trimesh (2.5D ground + low obstacle stubs) + textured visual tiles
     (ground tiles and 3D structure tiles, see scripts/build_twin.py). Returns (env, actor).
     structure_collision: which 3D structure collision to add next to the ground, both from
     scripts/build_collision.py -- "mesh" (simplified visual mesh, <variant>/structure_collision.npz),
     "voxel" (closed voxel shell from the point cloud, structure_collision_voxel.npz) or "none".
-    True / False are accepted as "mesh" / "none"."""
+    True / False are accepted as "mesh" / "none". collision=False adds the visual tiles only (no ground or
+    structure collision: for replays that pose the robots, it saves the GPU memory a large twin needs to render)."""
     twin_dir = Path(twin_dir)
-    mesh = load_glb_zup(twin_dir.parent / "ground.glb")
-    V = flatten_cleared(np.asarray(mesh.vertices, np.float64), twin_dir.parent, meta)
-    _add_static_mesh(gym, sim, V, drop_outside_ground(V, np.asarray(mesh.faces), twin_dir.parent, meta))
-    mode = {True: "mesh", False: "none", None: "none"}.get(structure_collision, structure_collision)
+    if collision:
+        mesh = load_glb_zup(twin_dir.parent / "ground.glb")
+        V = flatten_cleared(np.asarray(mesh.vertices, np.float64), twin_dir.parent, meta)
+        _add_static_mesh(gym, sim, V, drop_outside_ground(V, np.asarray(mesh.faces), twin_dir.parent, meta))
+    mode = {True: "mesh", False: "none", None: "none"}.get(structure_collision, structure_collision) if collision else "none"
     if mode != "none":
         sc = twin_dir / COLLISION_FILES[mode]
         if sc.exists():

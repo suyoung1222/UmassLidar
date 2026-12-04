@@ -1,0 +1,12 @@
+{
+  "map": "education",
+  "transform": "local_xy = scale * R(rot_deg) @ [x, y] + offset, with (x, y) the *_poses.csv columns (map frame with y flipped) and local_xy the twin's local metres (x east, y north)",
+  "scale": 0.0327315,
+  "rot_deg": 26.9942,
+  "offset": [
+    44.649,
+    316.409
+  ],
+  "source": "SIFT + RANSAC similarity between the reference figure panels (trajectory planner map, [0,10000]^2 = full panel, 0.0482 px/unit) and assets/twin/<map>/map_base.png",
+  "inliers": 226
+}
