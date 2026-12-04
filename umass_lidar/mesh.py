@@ -1,6 +1,6 @@
 """Airborne point cloud -> 2.5D terrain mesh + albedo texture + normal maps -> GLB.
 
-Airborne LiDAR is essentially 2.5D (one height per xy), so instead of Poisson / ball-pivoting
+An aerial point cloud (drone photogrammetry) is essentially 2.5D (one height per xy), so instead of Poisson / ball-pivoting
 we rasterize to a regular height grid. That gives a watertight, manifold-free-of-holes surface
 that is cheap and stable for physics, plus pixel-aligned texture / normal maps.
 
