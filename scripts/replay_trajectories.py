@@ -46,9 +46,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from umass_lidar import fleet_plan as FP, traj_replay as TR  # noqa: E402
-
-HIDE_Z = -500.0
+from umass_lidar import fleet_plan as FP, rig, traj_replay as TR  # noqa: E402
 
 
 def parse():
@@ -86,11 +84,17 @@ def parse():
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--view", default="top", help="viewer camera at start: top, free, or a robot name")
     ap.add_argument("--hold", action="store_true", help="keep the viewer open at the end")
+    ap.add_argument("--rest", type=float, nargs=2, default=None, metavar=("UGV", "UAV"),
+                    help="resting base heights above flat ground [m] instead of measuring them (to compare backends)")
+    ap.add_argument("--log-poses", action="store_true",
+                    help="write poses_rendered.csv (robot base poses and camera T_wc of every rendered frame)")
+    ap.add_argument("--subframes", type=int, default=2, help="Isaac Sim only: RTX subframes per rendered frame")
     ap.add_argument("--out", default=None)
     return ap.parse_args()
 
 
-def main():
+def main(run_replay=None):
+    """run_replay: the backend's run(a, mission, world, align, colors, out) (default: Isaac Gym, below)."""
     a = parse()
     mission = TR.load_mission(a.mission)
     mp = mission["meta"]["map"]
@@ -113,28 +117,7 @@ def main():
     print(f"[replay] alignment -> {out / 'alignment.png'}", flush=True)
     if a.preview:
         return
-    run(a, mission, world, align, colors, out)
-
-
-def _quat_mul(q, r):
-    x1, y1, z1, w1 = q
-    x2, y2, z2, w2 = r
-    return np.array([w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2, w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-                     w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2, w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2])
-
-
-def _quat_rot(q, v):
-    qv = np.r_[v, 0.0]
-    qc = np.array([-q[0], -q[1], -q[2], q[3]])
-    return _quat_mul(_quat_mul(q, qv), qc)[:3]
-
-
-def _quat_rpy(roll, pitch, yaw):
-    """xyzw of R = Rz(yaw) Ry(pitch) Rx(roll)."""
-    cr, sr, cp, sp, cy, sy = (np.cos(roll / 2), np.sin(roll / 2), np.cos(pitch / 2), np.sin(pitch / 2),
-                              np.cos(yaw / 2), np.sin(yaw / 2))
-    return np.array([sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
-                     cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy])
+    (run_replay or run)(a, mission, world, align, colors, out)
 
 
 def measure_rest(ugv_model, uav_model, seconds=1.5):
@@ -204,7 +187,7 @@ class Posed:
             p, q = st["pose"]["p"][i], st["pose"]["r"][i]
             pi = np.array([p["x"], p["y"], p["z"]], float)
             qi = np.array([q["x"], q["y"], q["z"], q["w"]], float)
-            self.rel.append((_quat_rot(bqi, pi - bp), _quat_mul(bqi, qi)))
+            self.rel.append((rig.quat_rot(bqi, pi - bp), rig.quat_mul(bqi, qi)))
         self.states = st.copy()
         for k in ("x", "y", "z"):
             self.states["vel"]["linear"][k] = 0.0
@@ -213,8 +196,8 @@ class Posed:
     def set(self, pos, quat):
         st = self.states
         for i, (rp, rq) in enumerate(self.rel):
-            p = pos + _quat_rot(quat, rp)
-            q = _quat_mul(quat, rq)
+            p = pos + rig.quat_rot(quat, rp)
+            q = rig.quat_mul(quat, rq)
             st["pose"]["p"][i] = tuple(p)
             st["pose"]["r"][i] = tuple(q)
         self.gym.set_actor_rigid_body_states(self.env, self.actor, st, self.STATE_ALL)
@@ -230,7 +213,7 @@ def run(a, mission, world, align, colors, out):
         from scipy import ndimage
         roof = ndimage.maximum_filter(sem == 2, size=2 * int(round(1.5 / res)) + 1)
         world["cam_dsm"] = np.where(roof, world["dsm"], h)
-    ugv_base, uav_rest = measure_rest(a.ugv_model, a.uav_model)
+    ugv_base, uav_rest = a.rest or measure_rest(a.ugv_model, a.uav_model)
     print(f"[replay] resting base height above ground: UGV {ugv_base:.3f} m, UAV {uav_rest:.3f} m "
           f"(UAV on the UGV deck at +{ugv_base + TR.UGV_DECK_M + uav_rest:.2f} m)", flush=True)
     gym, sim, sp = S.make_sim()
@@ -239,7 +222,7 @@ def run(a, mission, world, align, colors, out):
     for i, name in enumerate(mission["robots"]):
         kind = mission["robots"][name]["type"]
         actor = spawn_rigid(gym, sim, env, kind, a.ugv_model if kind == "ugv" else a.uav_model,
-                            np.array([0.0, 0.0, HIDE_Z]), 0.0, name, 1 << (i % 16))
+                            np.array([0.0, 0.0, TR.HIDE_Z]), 0.0, name, 1 << (i % 16))
         p = Posed(gym, env, actor, 0, kind, name)
         p.view_dist = a.chase_dist_ugv if kind == "ugv" else a.chase_dist_uav
         p.freeze()
@@ -250,26 +233,14 @@ def run(a, mission, world, align, colors, out):
         if tr["type"] == "ugv" and (tr["lag"].max() > 0.05 or np.abs(tr["offset"]).max() > 0.05):
             print(f"[replay] {nm}: kept clear of the UGVs before it: max lag {tr['lag'].max():.0f} s, "
                   f"max sideways {np.abs(tr['offset']).max():.1f} m", flush=True)
-    write_tracks(out / "tracks_local.csv", tracks, origin)
+    TR.write_tracks(out / "tracks_local.csv", tracks, origin)
 
     def pose_all(T):
         for p in robots:
             tr = tracks[p.name]
             pos, yaw, state, vis = TR.sample(tr, T)
             p.state, p.visible = state, vis
-            if not vis:
-                pos = np.r_[pos[:2], HIDE_Z]
-                quat = _quat_rpy(0.0, 0.0, yaw)
-            elif p.kind == "ugv":
-                c, s = np.cos(yaw), np.sin(yaw)
-                L, W = 0.7, 0.55
-                hz = TR._grid(world["ground"], res, np.array([pos[:2] + [L * c, L * s], pos[:2] - [L * c, L * s],
-                                                pos[:2] + [-W * s, W * c], pos[:2] - [-W * s, W * c]]))
-                pitch = -np.arctan2(hz[0] - hz[1], 2 * L)
-                roll = np.arctan2(hz[2] - hz[3], 2 * W)
-                quat = _quat_rpy(roll, pitch, yaw)
-            else:
-                quat = _quat_rpy(0.0, 0.0, yaw)
+            pos, quat = TR.robot_pose(p.kind, pos, yaw, vis, world["ground"], res)
             p.pos, p.yaw = pos, yaw
             if vis:
                 p.last = (pos.copy(), yaw)
@@ -289,8 +260,8 @@ def run(a, mission, world, align, colors, out):
     top = None
     if want_top and a.top == "square":
         side = 10000.0 * align.m_per_unit * (1 + 2 * a.top_margin)
-        top = SquareTopCamera(gym, env, align.to_local(np.array([[5000.0, -5000.0]]))[0], side,
-                              np.radians(align.rot + align.drot), gz)
+        top = S.TopDownCamera(gym, env, align.to_local(np.array([[5000.0, -5000.0]]))[0], (side, side), gz,
+                              hfov=30.0, theta=np.radians(align.rot + align.drot), far=4000.0)
     elif want_top:
         top = S.TopDownCamera(gym, env, center, span, gz, width=1080, height=1080, hfov=30.0)
     chases = {p.name: S.ChaseCamera(gym, env, p.view_dist) for p in robots} if (a.record_chase or a.stills) else {}
@@ -322,9 +293,14 @@ def run(a, mission, world, align, colors, out):
     print(f"[replay] {len(times)} frames, planner t {times[0]:.0f} .. {times[-1]:.0f} s at x{a.speed:g} "
           f"({len(times) / a.fps:.0f} s of video)", flush=True)
 
+    plog = TR.PoseLog(out / "poses_rendered.csv") if a.log_poses else None
     t0 = time.time()
     for k, T in enumerate(times):
         pose_all(T)
+        if plog is not None:
+            for p in robots:
+                if p.visible:
+                    plog.add(T, p.name, "robot", TR.pose_matrix(*p.base_pose()))
         if viewer is not None:
             for p in robots:
                 if p.visible:
@@ -332,11 +308,16 @@ def run(a, mission, world, align, colors, out):
         if top is not None or chases:
             for p in robots:
                 if p.name in chases and p.last is not None:
-                    place_chase(chases[p.name], *p.last, world, first=k == 0 or bool(a.stills))
+                    chases[p.name].look(*TR.chase_view(chases[p.name], *p.last, world, first=k == 0 or bool(a.stills)))
             gym.step_graphics(sim)
             gym.render_all_camera_sensors(sim)
+            if plog is not None:
+                if top is not None:
+                    plog.add(T, "top", "camera", top.optical_pose(sim))
+                for nm, c in chases.items():
+                    plog.add(T, f"{nm}_chase", "camera", c.optical_pose(sim))
             if top is not None:
-                img = draw_top(top.image(sim), top, T, robots, tracks, tasks, nodes, mission, colors, gz, a.speed)
+                img = TR.draw_top(top.image(sim), top, T, robots, tracks, tasks, nodes, mission, colors, gz, a.speed)
                 if a.stills:
                     cv2.imwrite(str(out / f"still_{T:06.0f}_top.png"), img[..., ::-1])
                 elif "top" in writers:
@@ -358,163 +339,13 @@ def run(a, mission, world, align, colors, out):
             print(f"[replay] frame {k}/{len(times)}  t={T:.0f} s  ({time.time() - t0:.0f} s wall)", flush=True)
     for w in writers.values():
         w.close()
+    if plog is not None:
+        plog.close()
     print(f"[replay] done ({time.time() - t0:.0f} s wall) -> {out}", flush=True)
     while viewer is not None and a.hold and viewer.step():
         pass
     sys.stdout.flush(); sys.stderr.flush()
     os._exit(0)        # destroying a large twin's sim / viewer can segfault inside Isaac Gym
-
-
-CHASE_OFFSETS = np.radians([0, 45, -45, 90, -90, 135, -135, 180])
-
-
-def _chase_eye(pos, a_, d, tgt, world, margin):
-    """Camera position d behind (pos, heading a_), raised until its line of sight to tgt clears the DSM."""
-    c = np.array([pos[0] - d * np.cos(a_), pos[1] - d * np.sin(a_), pos[2] + 0.45 * d])
-    dsm = world.get("cam_dsm")
-    if dsm is not None:
-        s = np.linspace(0.0, 0.6, 13)          # not the 40 % next to the robot: a robot hugging a wall stays framed
-        xy = c[:2] + s[:, None] * (tgt[:2] - c[:2])
-        need = TR._grid(dsm, world["res"], xy) + margin
-        c[2] = min(max(c[2], float(np.max((need - s * tgt[2]) / (1 - s)))), pos[2] + 1.95 * d)   # lift <= 1.5 d
-    return c
-
-
-class SquareTopCamera:
-    """Straight-down camera framed on the planner's map square and turned with it, so the square is upright in the
-    image as in the planner's own figures (planner +x right, +y' up). Same interface as S.TopDownCamera: the twin is
-    rendered rotated, nothing is resampled afterwards, and project() maps world points into the turned image."""
-
-    def __init__(self, gym, env, center_xy, side_m, theta, ground_z, px=1080, hfov=30.0):
-        from isaacgym import gymapi
-        self.gym, self.env, self.w, self.h = gym, env, px, px
-        cp = gymapi.CameraProperties()
-        cp.width = cp.height = px
-        cp.horizontal_fov = hfov
-        cp.near_plane, cp.far_plane = 1.0, 4000.0
-        self.handle = gym.create_camera_sensor(env, cp)
-        self.f = px / (2 * np.tan(np.radians(hfov) / 2))
-        self.cx, self.cy = map(float, center_xy)
-        self.theta, self.ground_z = float(theta), ground_z
-        self.z = ground_z + side_m / px * self.f
-        t = gymapi.Transform()
-        t.p = gymapi.Vec3(self.cx, self.cy, self.z)
-        qz = np.array([0.0, 0.0, np.sin(theta / 2), np.cos(theta / 2)])
-        q = _quat_mul(qz, np.array([-0.5, 0.5, 0.5, 0.5]))   # S.TopDownCamera's north-up look-down, turned by theta
-        t.r = gymapi.Quat(*map(float, q))
-        gym.set_camera_transform(self.handle, env, t)
-
-    def project(self, xyz):
-        xyz = np.atleast_2d(np.asarray(xyz, dtype=np.float64))
-        z = xyz[:, 2] if xyz.shape[1] > 2 else np.full(len(xyz), self.ground_z)
-        d = self.z - z
-        c, s = np.cos(self.theta), np.sin(self.theta)
-        dx, dy = xyz[:, 0] - self.cx, xyz[:, 1] - self.cy
-        u_, v_ = c * dx + s * dy, -s * dx + c * dy                 # world -> square frame
-        return np.stack([self.w / 2 + self.f * u_ / d, self.h / 2 - self.f * v_ / d], 1).astype(np.int32)
-
-    def image(self, sim):
-        from isaacgym import gymapi
-        return self.gym.get_camera_image(sim, self.env, self.handle, gymapi.IMAGE_COLOR) \
-            .reshape(self.h, self.w, 4)[..., :3].copy()
-
-
-def place_chase(cam, pos, yaw, world, first=False, smooth=0.3, margin=1.0, switch_m=3.0):
-    """S.ChaseCamera placement (behind the robot, yaw smoothed) that keeps the robot in sight: when a building (roof
-    cells of the semantic grid; tree canopies are ignored, the robot is under them anyway) blocks the view from behind, the camera swings round the robot (45 deg steps) to the side that needs the least
-    lift, then rises until the line of sight clears the DSM by `margin`. It only changes side when that saves more
-    than switch_m of height, so it does not flicker."""
-    from isaacgym import gymapi
-    cam.yaw = yaw if cam.yaw is None or first else cam.yaw + smooth * ((yaw - cam.yaw + np.pi) % (2 * np.pi) - np.pi)
-    d = cam.dist
-    tgt = np.array([pos[0], pos[1], pos[2] + 0.1 * d])
-    base_z = pos[2] + 0.45 * d
-    eyes = [_chase_eye(pos, cam.yaw + o, d, tgt, world, margin) for o in CHASE_OFFSETS]
-    lift = np.array([e[2] - base_z for e in eyes]) + 0.5 * np.abs(CHASE_OFFSETS)    # prefer behind the robot
-    cur = getattr(cam, "side", 0)
-    best = int(np.argmin(lift))
-    if first or lift[best] < lift[cur] - switch_m:
-        cur = best
-    cam.side = cur
-    c = eyes[cur]
-    z_prev = getattr(cam, "z_lift", None)
-    if z_prev is not None and not first and c[2] < z_prev:       # rise at once, come down smoothly
-        c[2] = z_prev + smooth * (c[2] - z_prev)
-    cam.z_lift = c[2]
-    cam.gym.set_camera_location(cam.handle, cam.env, gymapi.Vec3(*c), gymapi.Vec3(*tgt))
-
-
-def draw_top(img, top, T, robots, tracks, tasks, nodes, mission, colors, gz, speed):
-    """Trajectories (planner time <= T) projected on the ground, robot name riding on each head, tasks, nodes."""
-    import cv2
-    img = np.ascontiguousarray(img)
-    flat = lambda X: np.column_stack([np.asarray(X)[:, :2], np.full(len(X), gz)])  # noqa: E731
-    heads = []
-    for p in robots:
-        rgb = tuple(int(255 * c) for c in colors[p.name])
-        P = TR.trail(tracks[p.name], T)
-        if len(P) > 1:
-            Q = top.project(flat(P[::2] if len(P) > 4000 else P))
-            w = 4 if p.kind == "ugv" else 2
-            cv2.polylines(img, [Q], False, (0, 0, 0), w + 3, cv2.LINE_AA)
-            cv2.polylines(img, [Q], False, rgb, w, cv2.LINE_AA)
-        if p.visible:
-            heads.append((p, tuple(int(v) for v in top.project(flat(p.pos[None]))[0]), rgb))
-    for q in nodes:
-        u = tuple(int(v) for v in top.project(flat(q[None]))[0])
-        cv2.circle(img, u, 7, (0, 200, 0), -1, cv2.LINE_AA); cv2.circle(img, u, 7, (0, 0, 0), 2, cv2.LINE_AA)
-    for _, q, appear, served in tasks:               # over the trails, so served tasks stay visible
-        if appear > T:
-            continue
-        u = tuple(int(v) for v in top.project(flat(q[None]))[0])
-        if served is not None and served <= T:
-            cv2.circle(img, u, 5, (150, 150, 150), -1, cv2.LINE_AA); cv2.circle(img, u, 5, (0, 0, 0), 1, cv2.LINE_AA)
-        else:
-            cv2.circle(img, u, 6, (255, 255, 255), -1, cv2.LINE_AA); cv2.circle(img, u, 6, (0, 0, 0), 2, cv2.LINE_AA)
-    for p, u, rgb in heads:                          # robot markers: UGV square, UAV disc
-        if p.kind == "ugv":
-            cv2.rectangle(img, (u[0] - 7, u[1] - 7), (u[0] + 7, u[1] + 7), rgb, -1, cv2.LINE_AA)
-            cv2.rectangle(img, (u[0] - 7, u[1] - 7), (u[0] + 7, u[1] + 7), (0, 0, 0), 2, cv2.LINE_AA)
-    for p, u, rgb in heads:
-        if p.kind == "uav":
-            cv2.circle(img, u, 8, rgb, -1, cv2.LINE_AA); cv2.circle(img, u, 8, (0, 0, 0), 2, cv2.LINE_AA)
-    placed = []
-    for p, u, rgb in heads:                        # names last, so no line covers them
-        org = [u[0] + 10, u[1] + (-12 if p.kind == "uav" else 26)]     # UAV name above its head, UGV below
-        while any(abs(org[0] - o[0]) < 60 and abs(org[1] - o[1]) < 22 for o in placed):
-            org[1] += 24 if p.kind == "ugv" else -24                    # robots on the same spot: stack
-        placed.append(tuple(org))
-        TR.text(img, p.name, org, rgb, 0.6, 2)
-    cv2.rectangle(img, (0, 0), (img.shape[1], 34), (0, 0, 0), -1)
-    TR.text(img, f"{mission['name']}   t = {T:6.0f} s   (x{speed:g})", (10, 24), (255, 255, 255), 0.6, 2)
-    W, H = img.shape[1], img.shape[0]                 # legend + state: bottom right, on a translucent panel
-    x0, y0 = W - 210, H - 12 - 24 * len(robots)
-    panel = img[y0 - 8:H - 4, x0 - 8:W - 4]
-    panel[:] = (0.45 * panel).astype(np.uint8)
-    for i, p in enumerate(robots):
-        rgb = tuple(int(255 * c) for c in colors[p.name])
-        TR.text(img, f"{p.name}  {p.state}", (x0, y0 + 16 + 24 * i), rgb, 0.55, 2)
-    recent = [e for e in mission["events"] if T - 90.0 <= e["time"] <= T]
-    for i, e in enumerate(recent):
-        what = {"add_task": f"+{e['tasks']} tasks", "remove_ugv": "-1 UGV", "add_uav": "+1 UAV",
-                "remove_uav": "-1 UAV", "add_ugv": "+1 UGV"}.get(e["kind"], e["kind"])
-        TR.text(img, f"event t={e['time']:.0f} s: {what}", (10, img.shape[0] - 16 - 26 * i), (255, 230, 80), 0.6, 2)
-    return img
-
-
-def write_tracks(path, tracks, origin):
-    import csv
-    with open(path, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["robot", "t", "x", "y", "z", "yaw", "state", "utm_e", "utm_n", "h", "lag_s", "offset_m"])
-        for name, tr in tracks.items():
-            lag, off = tr.get("lag"), tr.get("offset")
-            for i in range(len(tr["t"])):
-                x, y = tr["xy"][i]
-                z = tr["z"][i]
-                w.writerow([name, f"{tr['t'][i]:.1f}", f"{x:.3f}", f"{y:.3f}", f"{z:.3f}", f"{tr['yaw'][i]:.4f}",
-                            tr["state"][i], f"{x + origin[0]:.3f}", f"{y + origin[1]:.3f}", f"{z + origin[2]:.3f}",
-                            f"{lag[i]:.1f}" if lag is not None else "", f"{off[i]:.2f}" if off is not None else ""])
 
 
 if __name__ == "__main__":

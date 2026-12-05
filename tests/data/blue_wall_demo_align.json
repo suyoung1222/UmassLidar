@@ -1,0 +1,10 @@
+{
+ "map": "blue_wall",
+ "transform": "identity: the poses are already the twin's local metres",
+ "scale": 1.0,
+ "rot_deg": 0.0,
+ "offset": [
+  0.0,
+  0.0
+ ]
+}

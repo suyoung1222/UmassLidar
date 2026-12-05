@@ -1,4 +1,6 @@
-"""Replay of externally planned UAV / UGV missions (no isaacgym import), used by scripts/replay_trajectories.py.
+"""Replay of externally planned UAV / UGV missions (no simulator import), used by scripts/replay_trajectories.py
+(Isaac Gym) and the Isaac Sim replay: mission loading, alignment, tracks, robot poses, chase-camera placement and
+the top-view drawing.
 
 Input (one mission = two files from the multi-robot planner):
     <name>_poses.csv   robot, t, x, y, z, yaw, state      10 Hz, planner map frame with y flipped (x' = x,
@@ -21,6 +23,7 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 
+from .rig import quat_rpy
 from .sim_assets import ROOT
 
 RATE_HZ = 10.0
@@ -482,3 +485,167 @@ def draw_overlay(world, mission, tracks, align, colors, out_png, max_px=2400):
         bgr = tuple(int(255 * c) for c in colors[name][::-1])
         text(img, name, (12 * th, (16 + 14 * i) * th), bgr, 0.4 * th, max(1, th - 1))
     cv2.imwrite(str(out_png), img)
+
+
+# ---------------------------------------------------------------- posing + views (any simulator backend)
+
+HIDE_Z = -500.0             # an "absent" robot is parked this far under the twin
+
+
+def robot_pose(kind, pos, yaw, visible, ground, res):
+    """(pos, quat xyzw) a replayed robot is set to: hidden under the twin when not visible, a UGV tilted to the bare
+    ground under its wheels (ground: bare-ground height grid, see bare_ground), a UAV level."""
+    if not visible:
+        return np.r_[pos[:2], HIDE_Z], quat_rpy(0.0, 0.0, yaw)
+    if kind == "ugv":
+        c, s = np.cos(yaw), np.sin(yaw)
+        L, W = 0.7, 0.55
+        hz = _grid(ground, res, np.array([pos[:2] + [L * c, L * s], pos[:2] - [L * c, L * s],
+                                          pos[:2] + [-W * s, W * c], pos[:2] - [-W * s, W * c]]))
+        pitch = -np.arctan2(hz[0] - hz[1], 2 * L)
+        roll = np.arctan2(hz[2] - hz[3], 2 * W)
+        return pos, quat_rpy(roll, pitch, yaw)
+    return pos, quat_rpy(0.0, 0.0, yaw)
+
+
+CHASE_OFFSETS = np.radians([0, 45, -45, 90, -90, 135, -135, 180])
+
+
+def _chase_eye(pos, a_, d, tgt, world, margin):
+    """Camera position d behind (pos, heading a_), raised until its line of sight to tgt clears the DSM."""
+    c = np.array([pos[0] - d * np.cos(a_), pos[1] - d * np.sin(a_), pos[2] + 0.45 * d])
+    dsm = world.get("cam_dsm")
+    if dsm is not None:
+        s = np.linspace(0.0, 0.6, 13)          # not the 40 % next to the robot: a robot hugging a wall stays framed
+        xy = c[:2] + s[:, None] * (tgt[:2] - c[:2])
+        need = _grid(dsm, world["res"], xy) + margin
+        c[2] = min(max(c[2], float(np.max((need - s * tgt[2]) / (1 - s)))), pos[2] + 1.95 * d)   # lift <= 1.5 d
+    return c
+
+
+def chase_view(cam, pos, yaw, world, first=False, smooth=0.3, margin=1.0, switch_m=3.0):
+    """(eye, target) of a chase camera (behind the robot, yaw smoothed, as rig.chase_eye) that keeps the robot in
+    sight: when a building (roof cells of the semantic grid; tree canopies are ignored, the robot is under them
+    anyway) blocks the view from behind, the camera swings round the robot (45 deg steps) to the side that needs the
+    least lift, then rises until the line of sight clears world["cam_dsm"] by `margin`. It only changes side when that
+    saves more than switch_m of height, so it does not flicker. cam: any object with .dist and .yaw (None at first);
+    the smoothing state (yaw, side, z_lift) is kept on it."""
+    cam.yaw = yaw if cam.yaw is None or first else cam.yaw + smooth * ((yaw - cam.yaw + np.pi) % (2 * np.pi) - np.pi)
+    d = cam.dist
+    tgt = np.array([pos[0], pos[1], pos[2] + 0.1 * d])
+    base_z = pos[2] + 0.45 * d
+    eyes = [_chase_eye(pos, cam.yaw + o, d, tgt, world, margin) for o in CHASE_OFFSETS]
+    lift = np.array([e[2] - base_z for e in eyes]) + 0.5 * np.abs(CHASE_OFFSETS)    # prefer behind the robot
+    cur = getattr(cam, "side", 0)
+    best = int(np.argmin(lift))
+    if first or lift[best] < lift[cur] - switch_m:
+        cur = best
+    cam.side = cur
+    c = eyes[cur]
+    z_prev = getattr(cam, "z_lift", None)
+    if z_prev is not None and not first and c[2] < z_prev:       # rise at once, come down smoothly
+        c[2] = z_prev + smooth * (c[2] - z_prev)
+    cam.z_lift = c[2]
+    return c, tgt
+
+
+def draw_top(img, top, T, robots, tracks, tasks, nodes, mission, colors, gz, speed):
+    """Trajectories (planner time <= T) projected on the ground, robot name riding on each head, tasks, nodes."""
+    import cv2
+    img = np.ascontiguousarray(img)
+    flat = lambda X: np.column_stack([np.asarray(X)[:, :2], np.full(len(X), gz)])  # noqa: E731
+    heads = []
+    for p in robots:
+        rgb = tuple(int(255 * c) for c in colors[p.name])
+        P = trail(tracks[p.name], T)
+        if len(P) > 1:
+            Q = top.project(flat(P[::2] if len(P) > 4000 else P))
+            w = 4 if p.kind == "ugv" else 2
+            cv2.polylines(img, [Q], False, (0, 0, 0), w + 3, cv2.LINE_AA)
+            cv2.polylines(img, [Q], False, rgb, w, cv2.LINE_AA)
+        if p.visible:
+            heads.append((p, tuple(int(v) for v in top.project(flat(p.pos[None]))[0]), rgb))
+    for q in nodes:
+        u = tuple(int(v) for v in top.project(flat(q[None]))[0])
+        cv2.circle(img, u, 7, (0, 200, 0), -1, cv2.LINE_AA); cv2.circle(img, u, 7, (0, 0, 0), 2, cv2.LINE_AA)
+    for _, q, appear, served in tasks:               # over the trails, so served tasks stay visible
+        if appear > T:
+            continue
+        u = tuple(int(v) for v in top.project(flat(q[None]))[0])
+        if served is not None and served <= T:
+            cv2.circle(img, u, 5, (150, 150, 150), -1, cv2.LINE_AA); cv2.circle(img, u, 5, (0, 0, 0), 1, cv2.LINE_AA)
+        else:
+            cv2.circle(img, u, 6, (255, 255, 255), -1, cv2.LINE_AA); cv2.circle(img, u, 6, (0, 0, 0), 2, cv2.LINE_AA)
+    for p, u, rgb in heads:                          # robot markers: UGV square, UAV disc
+        if p.kind == "ugv":
+            cv2.rectangle(img, (u[0] - 7, u[1] - 7), (u[0] + 7, u[1] + 7), rgb, -1, cv2.LINE_AA)
+            cv2.rectangle(img, (u[0] - 7, u[1] - 7), (u[0] + 7, u[1] + 7), (0, 0, 0), 2, cv2.LINE_AA)
+    for p, u, rgb in heads:
+        if p.kind == "uav":
+            cv2.circle(img, u, 8, rgb, -1, cv2.LINE_AA); cv2.circle(img, u, 8, (0, 0, 0), 2, cv2.LINE_AA)
+    placed = []
+    for p, u, rgb in heads:                        # names last, so no line covers them
+        org = [u[0] + 10, u[1] + (-12 if p.kind == "uav" else 26)]     # UAV name above its head, UGV below
+        while any(abs(org[0] - o[0]) < 60 and abs(org[1] - o[1]) < 22 for o in placed):
+            org[1] += 24 if p.kind == "ugv" else -24                    # robots on the same spot: stack
+        placed.append(tuple(org))
+        text(img, p.name, org, rgb, 0.6, 2)
+    cv2.rectangle(img, (0, 0), (img.shape[1], 34), (0, 0, 0), -1)
+    text(img, f"{mission['name']}   t = {T:6.0f} s   (x{speed:g})", (10, 24), (255, 255, 255), 0.6, 2)
+    W, H = img.shape[1], img.shape[0]                 # legend + state: bottom right, on a translucent panel
+    x0, y0 = W - 210, H - 12 - 24 * len(robots)
+    panel = img[y0 - 8:H - 4, x0 - 8:W - 4]
+    panel[:] = (0.45 * panel).astype(np.uint8)
+    for i, p in enumerate(robots):
+        rgb = tuple(int(255 * c) for c in colors[p.name])
+        text(img, f"{p.name}  {p.state}", (x0, y0 + 16 + 24 * i), rgb, 0.55, 2)
+    recent = [e for e in mission["events"] if T - 90.0 <= e["time"] <= T]
+    for i, e in enumerate(recent):
+        what = {"add_task": f"+{e['tasks']} tasks", "remove_ugv": "-1 UGV", "add_uav": "+1 UAV",
+                "remove_uav": "-1 UAV", "add_ugv": "+1 UGV"}.get(e["kind"], e["kind"])
+        text(img, f"event t={e['time']:.0f} s: {what}", (10, img.shape[0] - 16 - 26 * i), (255, 230, 80), 0.6, 2)
+    return img
+
+
+def write_tracks(path, tracks, origin):
+    import csv
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["robot", "t", "x", "y", "z", "yaw", "state", "utm_e", "utm_n", "h", "lag_s", "offset_m"])
+        for name, tr in tracks.items():
+            lag, off = tr.get("lag"), tr.get("offset")
+            for i in range(len(tr["t"])):
+                x, y = tr["xy"][i]
+                z = tr["z"][i]
+                w.writerow([name, f"{tr['t'][i]:.1f}", f"{x:.3f}", f"{y:.3f}", f"{z:.3f}", f"{tr['yaw'][i]:.4f}",
+                            tr["state"][i], f"{x + origin[0]:.3f}", f"{y + origin[1]:.3f}", f"{z + origin[2]:.3f}",
+                            f"{lag[i]:.1f}" if lag is not None else "", f"{off[i]:.2f}" if off is not None else ""])
+
+
+class PoseLog:
+    """poses_rendered.csv: what a replay frame actually rendered, for comparing backends. One row per robot (base
+    link pose in the world) and per camera (OpenCV optical camera-to-world T_wc) and frame; r00..r22 row-major."""
+
+    COLS = ["t", "name", "kind", "x", "y", "z"] + [f"r{i}{j}" for i in range(3) for j in range(3)]
+
+    def __init__(self, path):
+        self.f = open(path, "w", newline="")
+        self.w = csv.writer(self.f)
+        self.w.writerow(self.COLS)
+
+    def add(self, T, name, kind, M):
+        M = np.asarray(M, float)
+        self.w.writerow([f"{T:.2f}", name, kind] + [f"{v:.6f}" for v in M[:3, 3]] +
+                        [f"{v:.8f}" for v in M[:3, :3].ravel()])
+
+    def close(self):
+        self.f.close()
+
+
+def pose_matrix(pos, quat):
+    """4x4 from (xyz, quat xyzw)."""
+    from .rig import quat_to_R
+    M = np.eye(4)
+    M[:3, :3] = quat_to_R(np.asarray(quat, float) / np.linalg.norm(quat))
+    M[:3, 3] = pos
+    return M

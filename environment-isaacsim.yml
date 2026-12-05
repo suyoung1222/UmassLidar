@@ -1,0 +1,26 @@
+# Isaac Sim backend (scripts/isim/*). The Isaac Gym env (environment.yml, py3.8) stays as it is; both envs run
+# the same checkout and share the simulator-free core (umass_lidar/{scene,rig,traj_replay,fleet_plan,nav,...}).
+#
+#   conda env create -f environment-isaacsim.yml
+#   conda activate umasstwin-isim
+#   python -c "import isaacsim"            # once: asks you to accept the NVIDIA Omniverse EULA (stored per env)
+#   python tests/test_core_imports.py      # core must import here too (py3.11, numpy 2.x)
+#
+# Isaac Sim needs Python 3.11 and a GLIBC >= 2.35 system (Ubuntu 22.04+). The version is pinned only here.
+name: umasstwin-isim
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - --extra-index-url https://pypi.nvidia.com
+      - isaacsim[all,extscache]==5.1.0
+      - scipy
+      - trimesh
+      - opencv-python-headless
+      - pillow
+      - matplotlib
+      - imageio
+      - imageio-ffmpeg
+      - pyyaml

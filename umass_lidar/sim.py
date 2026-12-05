@@ -1,4 +1,9 @@
-"""Isaac Gym helpers shared by the experiment scripts (import isaacgym before torch/this module)."""
+"""Isaac Gym backend: helpers shared by the experiment scripts (import isaacgym before torch/this module).
+
+Only the Isaac Gym calls live here. What the twin's collision is (scene.py), camera framing / intrinsics / poses and
+the skid-steer drive (rig.py) and the quadrotor's rotor model (uav.py) are backend neutral and shared with the
+Isaac Sim backend.
+"""
 from __future__ import annotations
 
 import contextlib
@@ -9,10 +14,27 @@ from pathlib import Path
 import numpy as np
 from isaacgym import gymapi
 
-from .mesh import load_glb_zup
+from . import rig
+from .rig import D455  # noqa: F401 (re-exported)
+from .scene import (COLLISION_FILES, collision_meshes, drop_low_clutter, drop_outside_ground,  # noqa: F401
+                    flatten_cleared)
 from .sim_assets import FLEET_COLORS, load_terrain_data, resolve_twin, robot_config  # noqa: F401 (re-exported)
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Isaac Gym camera axes (x forward, y left, z up) -> OpenCV optical axes (x right, y down, z forward)
+GYM_CAM_TO_CV = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], dtype=np.float64)
+# camera rotation (xyzw) that looks straight down with image up = north (camera x fwd -> -Z, y left -> -X, z up -> +Y)
+GYM_LOOK_DOWN = np.array([-0.5, 0.5, 0.5, 0.5])
+
+
+def camera_optical_pose(gym, sim, env, handle):
+    """4x4 OpenCV optical camera-to-world of a camera sensor (whatever placed it)."""
+    t = gym.get_camera_transform(sim, env, handle)
+    T = np.eye(4)
+    T[:3, :3] = rig.quat_to_R(np.array([t.r.x, t.r.y, t.r.z, t.r.w], np.float64)) @ GYM_CAM_TO_CV
+    T[:3, 3] = [t.p.x, t.p.y, t.p.z]
+    return T
 
 
 def make_sim(dt=1 / 120):
@@ -69,84 +91,6 @@ def _add_static_mesh(gym, sim, V, F):
     gym.add_triangle_mesh(sim, V.flatten(), F.flatten(), tp)
 
 
-COLLISION_FILES = {"mesh": "structure_collision.npz", "voxel": "structure_collision_voxel.npz"}
-
-
-def flatten_cleared(V, twin_root, meta):
-    """Lower the collision ground to the bare ground where the drivable-area edits say "this is ground"
-    (ignored obstacle speckles, allow polygons; see nav.load_drivable_edits), so the 0.6 m obstacle
-    stubs there do not stop a robot the planner sends through. Structure collision is not touched."""
-    from . import nav
-    gf, sf = twin_root / "ground_ground.npy", twin_root / "ground_semantic.npy"
-    if not (gf.exists() and sf.exists()):
-        return V
-    g, sem = np.load(gf), np.load(sf)
-    res = meta["mesh_res"]
-    clear = nav.cleared_mask(sem.shape, res, sem != 0, nav.load_drivable_edits(twin_root)) & ((sem == 1) | (sem == 2))
-    if not clear.any():
-        return V
-    ix = np.clip((V[:, 0] / res).astype(np.int64), 0, sem.shape[1] - 1)
-    iy = np.clip((V[:, 1] / res).astype(np.int64), 0, sem.shape[0] - 1)
-    hit = clear[iy, ix]
-    V = V.copy()
-    V[hit, 2] = g[iy[hit], ix[hit]]
-    print(f"[twin] collision ground flattened on {hit.sum() * res * res:.0f} m2 (drivable-area edits)")
-    return V
-
-
-def drop_outside_ground(V, F, twin_root, meta, margin_m=2.0):
-    """Ground collision faces over the no-data area outside the site (no-data connected to the map border),
-    farther than margin_m from any data. Nothing can be planned there, and the Isaac Gym viewer crashes
-    (segfault in draw_viewer) once all collision meshes together exceed about 21.5 M triangles, which
-    the full 0.25 m ground grid plus the voxel structure collision does on a large site."""
-    from scipy import ndimage
-    sf = twin_root / "ground_semantic.npy"
-    if not sf.exists():
-        return F
-    sem = np.load(sf)
-    res = meta["mesh_res"]
-    lab, _ = ndimage.label(sem == 3)
-    edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
-    outside = np.isin(lab, edge[edge > 0])
-    outside = ndimage.binary_erosion(outside, iterations=max(1, int(round(margin_m / res))), border_value=1)
-    c = np.asarray(V)[F].mean(1)
-    ix = np.clip((c[:, 0] / res).astype(np.int64), 0, sem.shape[1] - 1)
-    iy = np.clip((c[:, 1] / res).astype(np.int64), 0, sem.shape[0] - 1)
-    drop = outside[iy, ix]
-    if drop.any():
-        print(f"[twin] ground collision: {drop.sum()} of {len(F)} faces outside the site (no data) removed")
-    return F[~drop]
-
-
-def drop_low_clutter(V, F, twin_root, meta, below_m=2.0, keep_margin_m=0.5):
-    """Structure collision faces lower than below_m above the bare ground, over cells that the planner treats
-    as ground (semantic ground, or speckles ignored by the drivable-area edits) and farther than keep_margin_m
-    from any obstacle it still avoids. In LiDAR twins these are fragments meshed from a few low-branch or noise
-    returns: too sparse to be an obstacle in the semantic grid, but they stop a robot on open paving.
-    Only done while the speckle filter is on (nav.load_drivable_edits). Walls, cars, large trunks (still obstacles
-    in the planner) and everything above below_m keep their collision; a pole as small as a speckle does not."""
-    from scipy import ndimage
-
-    from . import nav
-    gf, sf = twin_root / "ground_ground.npy", twin_root / "ground_semantic.npy"
-    edits = nav.load_drivable_edits(twin_root)
-    if not (gf.exists() and sf.exists()) or not edits[0]["max_m2"]:
-        return F
-    g, sem = np.load(gf), np.load(sf)
-    res = meta["mesh_res"]
-    # allow polygons are not counted as ground here: a wall inside one keeps its 3D collision
-    avoid = (sem != 0) & ~nav.speckle_mask(sem != 0, res, edits[0]["max_m2"])
-    avoid = ndimage.binary_dilation(avoid, iterations=max(1, int(round(keep_margin_m / res))))
-    c = V[F].mean(1)
-    ix = np.clip((c[:, 0] / res).astype(np.int64), 0, sem.shape[1] - 1)
-    iy = np.clip((c[:, 1] / res).astype(np.int64), 0, sem.shape[0] - 1)
-    drop = ~avoid[iy, ix] & (c[:, 2] - g[iy, ix] < below_m)
-    if drop.any():
-        print(f"[twin] structure collision: {drop.sum()} low clutter faces over drivable ground removed "
-              f"(speckle filter on; drivable_edits.json speckle_m2 = 0 keeps them)")
-    return F[~drop]
-
-
 def add_twin(gym, sim, twin_dir, meta, structure_collision="mesh", collision=True):
     """Collision trimesh (2.5D ground + low obstacle stubs) + textured visual tiles
     (ground tiles and 3D structure tiles, see scripts/build_twin.py). Returns (env, actor).
@@ -154,24 +98,12 @@ def add_twin(gym, sim, twin_dir, meta, structure_collision="mesh", collision=Tru
     scripts/build_collision.py -- "mesh" (simplified visual mesh, <variant>/structure_collision.npz),
     "voxel" (closed voxel shell from the point cloud, structure_collision_voxel.npz) or "none".
     True / False are accepted as "mesh" / "none". collision=False adds the visual tiles only (no ground or
-    structure collision: for replays that pose the robots, it saves the GPU memory a large twin needs to render)."""
+    structure collision: for replays that pose the robots, it saves the GPU memory a large twin needs to render).
+    The meshes come from scene.collision_meshes (shared with the Isaac Sim backend)."""
     twin_dir = Path(twin_dir)
     if collision:
-        mesh = load_glb_zup(twin_dir.parent / "ground.glb")
-        V = flatten_cleared(np.asarray(mesh.vertices, np.float64), twin_dir.parent, meta)
-        _add_static_mesh(gym, sim, V, drop_outside_ground(V, np.asarray(mesh.faces), twin_dir.parent, meta))
-    mode = {True: "mesh", False: "none", None: "none"}.get(structure_collision, structure_collision) if collision else "none"
-    if mode != "none":
-        sc = twin_dir / COLLISION_FILES[mode]
-        if sc.exists():
-            d = np.load(sc)
-            F = drop_low_clutter(d["V"], d["F"], twin_dir.parent, meta)
-            _add_static_mesh(gym, sim, d["V"], F)
-            print(f"[twin] structure collision ({mode}): {len(F)} faces")
-        else:
-            flag = " --mode voxel" if mode == "voxel" else ""
-            print(f"[twin] no {sc.name}; structures are visual-only "
-                  f"(run scripts/build_collision.py{flag} in the processing env)")
+        for _, V, F in collision_meshes(twin_dir, meta, structure_collision):
+            _add_static_mesh(gym, sim, V, F)
 
     o = gymapi.AssetOptions()
     o.fix_base_link = True
@@ -192,6 +124,7 @@ class WheeledRobot:
         """collision_filter: bodies sharing a filter bit never collide, so one bit per robot switches
         self-collision off and keeps robot-robot collision on."""
         self.gym, self.env, self.cfg = gym, env, robot_config(name)
+        self.drive = rig.SkidSteer(self.cfg, gym.get_sim_params(sim).dt)
         ro = gymapi.AssetOptions()
         ro.default_dof_drive_mode = int(gymapi.DOF_MODE_VEL)
         ro.collapse_fixed_joints = False
@@ -201,8 +134,7 @@ class WheeledRobot:
         self.is_left = np.array([n in self.cfg["left_wheels"] for n in dofs])
         self.is_right = np.array([n in self.cfg["right_wheels"] for n in dofs])
         t = gymapi.Transform()
-        z = float(h[int(xy[1] / res), int(xy[0] / res)])
-        t.p = gymapi.Vec3(xy[0], xy[1], z + self.cfg["wheel_radius"] * 2 + 0.15)
+        t.p = gymapi.Vec3(xy[0], xy[1], rig.ugv_spawn_z(h, res, xy, self.cfg))
         t.r = gymapi.Quat.from_axis_angle(gymapi.Vec3(0, 0, 1), yaw)
         self.actor = gym.create_actor(env, asset, t, actor_name or name, 0, collision_filter)
         self.mass = sum(b.mass for b in gym.get_actor_rigid_body_properties(env, self.actor))
@@ -214,7 +146,6 @@ class WheeledRobot:
         props["effort"].fill(self.mass * 9.81 * self.cfg["wheel_radius"] * 1.0)
         gym.set_actor_dof_properties(env, self.actor, props)
         self.base = gym.find_actor_rigid_body_index(env, self.actor, "base_link", gymapi.DOMAIN_ACTOR)
-        self.dt, self._wi = gym.get_sim_params(sim).dt, 0.0
 
     def state(self):
         """(pos xyz, quat xyzw, yaw, forward speed, yaw rate)"""
@@ -223,22 +154,13 @@ class WheeledRobot:
         lv, av = st["vel"]["linear"][self.base], st["vel"]["angular"][self.base]
         pos = np.array([p["x"], p["y"], p["z"]])
         quat = np.array([q["x"], q["y"], q["z"], q["w"]])
-        yaw = np.arctan2(2 * (quat[3] * quat[2] + quat[0] * quat[1]),
-                         1 - 2 * (quat[1] ** 2 + quat[2] ** 2))
+        yaw = rig.quat_yaw(quat)
         v = lv["x"] * np.cos(yaw) + lv["y"] * np.sin(yaw)
-        return pos, quat, float(yaw), float(v), float(av["z"])
+        return pos, quat, yaw, float(v), float(av["z"])
 
     def command(self, v, w):
-        r, tr = self.cfg["wheel_radius"], self.cfg["track"]
-        if self.cfg.get("yaw_feedback") and self.dt:
-            # skid-steer scrub: the body yaws far slower than the wheel differential implies, so
-            # close the loop on the measured yaw rate (PI, anti-windup clamp on the differential)
-            wm = self.state()[4]
-            self._wi = float(np.clip(self._wi + 6.0 * (w - wm) * self.dt, -12.0, 12.0))
-            if abs(w) < 1e-3 and abs(v) < 1e-3:
-                self._wi = 0.0
-            w = w + 2.0 * (w - wm) + self._wi
-        wl, wr = (v - w * tr / 2) / r, (v + w * tr / 2) / r
+        wm = self.state()[4] if self.drive.feedback else None
+        wl, wr = self.drive.wheel_speeds(v, w, wm)
         tgt = np.where(self.is_left, wl, np.where(self.is_right, wr, 0.0)).astype(np.float32)
         self.gym.set_actor_dof_velocity_targets(self.env, self.actor, tgt)
 
@@ -383,12 +305,9 @@ class FollowViewer:
         elif self.cur is not None:
             fn, dist = self.targets[self.cur]
             pos, yaw = fn()
-            if self.cam_yaw is None:
-                self.cam_yaw = yaw
-            self.cam_yaw += 0.03 * ((yaw - self.cam_yaw + np.pi) % (2 * np.pi) - np.pi)
-            d, a = dist * self.zoom, self.cam_yaw + self.orbit
-            cam = gymapi.Vec3(pos[0] - d * np.cos(a), pos[1] - d * np.sin(a), pos[2] + 0.45 * d)
-            self.gym.viewer_camera_look_at(self.viewer, self.env, cam, gymapi.Vec3(pos[0], pos[1], pos[2] + 0.1 * d))
+            self.cam_yaw = rig.smooth_yaw(self.cam_yaw, yaw, 0.03)
+            eye, tgt = rig.chase_eye(pos, self.cam_yaw + self.orbit, dist * self.zoom)
+            self.gym.viewer_camera_look_at(self.viewer, self.env, gymapi.Vec3(*eye), gymapi.Vec3(*tgt))
         self.gym.step_graphics(self.sim)
         self.gym.draw_viewer(self.viewer, self.sim, True)
 
@@ -410,41 +329,32 @@ class FollowViewer:
         self.gym.destroy_viewer(self.viewer)
 
 
-class TopDownCamera:
-    """Perspective camera looking straight down, north up / east right, with a simple
-    world->pixel projection for drawing overlays."""
+class TopDownCamera(rig.TopDownView):
+    """Perspective camera looking straight down, north up / east right (or turned by theta, rad CCW), with the
+    world->pixel projection of rig.TopDownView for drawing overlays."""
 
-    def __init__(self, gym, env, center_xy, span_xy, ground_z, width=1080, height=1080, hfov=40.0):
-        self.gym, self.env, self.w, self.h = gym, env, width, height
+    def __init__(self, gym, env, center_xy, span_xy, ground_z, width=1080, height=1080, hfov=40.0, theta=0.0,
+                 far=2000.0):
+        super().__init__(center_xy, span_xy, ground_z, width, height, hfov, theta)
+        self.gym, self.env = gym, env
         cp = gymapi.CameraProperties()
         cp.width, cp.height, cp.horizontal_fov = width, height, hfov
-        cp.near_plane, cp.far_plane = 1.0, 2000.0
+        cp.near_plane, cp.far_plane = 1.0, far
         self.handle = gym.create_camera_sensor(env, cp)
-        self.f = width / (2 * np.tan(np.radians(hfov) / 2))
-        need = max(span_xy[0] / width, span_xy[1] / height)          # metres per pixel
-        self.cx, self.cy = center_xy
-        self.z = ground_z + need * self.f
-        self.ground_z = ground_z
         t = gymapi.Transform()
         t.p = gymapi.Vec3(self.cx, self.cy, self.z)
-        # camera axes (x fwd, y left, z up) -> world: fwd = -Z, left = -X, up = +Y
-        t.r = gymapi.Quat(-0.5, 0.5, 0.5, 0.5)
+        q = GYM_LOOK_DOWN
+        if self.theta:
+            q = rig.quat_mul(np.array([0.0, 0.0, np.sin(self.theta / 2), np.cos(self.theta / 2)]), q)
+        t.r = gymapi.Quat(*map(float, q))
         gym.set_camera_transform(self.handle, env, t)
-
-    def project(self, xyz):
-        xyz = np.atleast_2d(np.asarray(xyz, dtype=np.float64))
-        z = xyz[:, 2] if xyz.shape[1] > 2 else np.full(len(xyz), self.ground_z)
-        d = self.z - z
-        u = self.w / 2 + self.f * (xyz[:, 0] - self.cx) / d
-        v = self.h / 2 - self.f * (xyz[:, 1] - self.cy) / d
-        return np.stack([u, v], 1).astype(np.int32)
 
     def image(self, sim):
         return self.gym.get_camera_image(sim, self.env, self.handle, gymapi.IMAGE_COLOR) \
             .reshape(self.h, self.w, 4)[..., :3].copy()
 
-
-D455 = dict(width=1280, height=720, fps=30, hfov=87.0, depth_min=0.52, depth_max=20.0)
+    def optical_pose(self, sim):
+        return camera_optical_pose(self.gym, sim, self.env, self.handle)
 
 
 class RGBDCamera:
@@ -467,8 +377,7 @@ class RGBDCamera:
         self.lt = lt
         self.body = gym.find_actor_rigid_body_index(env, robot.actor, link, gymapi.DOMAIN_ACTOR)
         self.robot = robot
-        fx = spec["width"] / (2 * np.tan(np.radians(spec["hfov"]) / 2))
-        self.K = [[fx, 0, spec["width"] / 2], [0, fx, spec["height"] / 2], [0, 0, 1]]
+        self.K = rig.pinhole_K(spec)
 
     def read(self, sim):
         """(rgb uint8 HxWx3, depth uint16 mm HxW, valid fraction)"""
@@ -485,21 +394,12 @@ class RGBDCamera:
         p, q = st["pose"]["p"][self.body], st["pose"]["r"][self.body]
         return [float(p["x"]), float(p["y"]), float(p["z"])], [float(q["x"]), float(q["y"]), float(q["z"]), float(q["w"])]
 
-    # Isaac Gym camera axes (x forward, y left, z up) -> OpenCV optical axes (x right, y down, z forward)
-    _GYM_TO_CV = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], dtype=np.float64)
-
     def optical_pose(self):
         """4x4 camera-to-world of the OpenCV optical frame (x right, y down, z forward), the frame in which
         K and the depth image of read() hold: X_world = T @ [z * K^-1 (u, v, 1), 1]."""
-        from scipy.spatial.transform import Rotation
         p, q = self.pose()
-        Rb = Rotation.from_quat(q).as_matrix()
-        lq = self.lt.r
-        Rl = Rotation.from_quat([lq.x, lq.y, lq.z, lq.w]).as_matrix()
-        T = np.eye(4)
-        T[:3, :3] = Rb @ Rl @ self._GYM_TO_CV
-        T[:3, 3] = np.asarray(p) + Rb @ np.array([self.lt.p.x, self.lt.p.y, self.lt.p.z])
-        return T
+        lp, lq = self.lt.p, self.lt.r
+        return rig.optical_pose(p, q, [lp.x, lp.y, lp.z], [lq.x, lq.y, lq.z, lq.w], GYM_CAM_TO_CV)
 
 
 class ChaseCamera:
@@ -511,16 +411,22 @@ class ChaseCamera:
         cp.width, cp.height, cp.horizontal_fov = width, height, hfov
         cp.near_plane, cp.far_plane = 0.05, 2000.0
         self.handle = gym.create_camera_sensor(env, cp)
-        self.yaw = None
+        self.yaw = self.eye = self.target = None
 
     def place(self, pos, yaw, smooth=0.15):
         """Move behind (pos, yaw); call before render_all_camera_sensors."""
-        self.yaw = yaw if self.yaw is None else self.yaw + smooth * ((yaw - self.yaw + np.pi) % (2 * np.pi) - np.pi)
-        d, a = self.dist, self.yaw
-        self.gym.set_camera_location(self.handle, self.env,
-                                     gymapi.Vec3(pos[0] - d * np.cos(a), pos[1] - d * np.sin(a), pos[2] + 0.45 * d),
-                                     gymapi.Vec3(pos[0], pos[1], pos[2] + 0.1 * d))
+        self.yaw = rig.smooth_yaw(self.yaw, yaw, smooth)
+        self.look(*rig.chase_eye(pos, self.yaw, self.dist))
+
+    def look(self, eye, target):
+        self.eye, self.target = np.asarray(eye, np.float64), np.asarray(target, np.float64)
+        self.gym.set_camera_location(self.handle, self.env, gymapi.Vec3(*map(float, eye)), gymapi.Vec3(*map(float, target)))
 
     def image(self, sim):
         return self.gym.get_camera_image(sim, self.env, self.handle, gymapi.IMAGE_COLOR) \
             .reshape(self.h, self.w, 4)[..., :3].copy()
+
+    def optical_pose(self, sim):
+        # set_camera_location renders without roll, but get_camera_transform then reports a rotation rolled about the
+        # view axis (by up to ~45 deg, depending on the heading), so the pose comes from the eye / target instead
+        return rig.look_at_optical(self.eye, self.target)

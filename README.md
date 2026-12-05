@@ -1,10 +1,13 @@
 # UmassLidar
 
-A repo that builds Isaac Gym digital twins of the UMass Amherst campus from point clouds (drone photogrammetry and
+A repo that builds digital twins of the UMass Amherst campus from point clouds (drone photogrammetry and
 handheld LiDAR), and runs UGV / UAV navigation experiments and driving-data collection inside them.
 
+- **Two simulator backends, same twins and outputs**: Isaac Gym Preview 4 (env `umasstwin`, `scripts/*.py`) and
+  Isaac Sim 5.1 (env `umasstwin-isim`, `scripts/isim/*.py`, see [4f](#4f-isaac-sim-backend-scriptsisim)).
+  The commands below use Isaac Gym; teleoperation is Isaac Gym only for now.
 - **Main pipeline** (Quick guideline): crop a site from the EE2023 campus point cloud (`Airborne.las`) → digital twin with ortho ground
-  → UGV / UAV fleet navigation, teleoperation and planner replay in Isaac Gym.
+  → UGV / UAV fleet navigation, teleoperation and planner replay in Isaac Gym or Isaac Sim.
 - **Handheld LiDAR twin**: a twin from a walked RESEPI session (LiDAR + photos + INS): [handheld_twin.md](handheld_twin.md).
 
 # Datasets
@@ -183,6 +186,36 @@ python scripts/replay_trajectories.py data/trajectories/UAV_UGV_trajectories/cam
     --variant lite --headless --record --record-chase --speed 30
 ```
 
+## 4f. Isaac Sim backend (`scripts/isim/`)
+
+The same experiments in Isaac Sim 5.1 (PhysX 5, RTX rendering), with the same options and outputs as the Isaac Gym scripts.
+Runs in its own env, `umasstwin-isim` (see Environments).
+
+```bash
+conda activate umasstwin-isim
+# twin -> USD, cached in assets/twin/<name>/usd/<variant>/ (the scripts below build it on first use); --render checks one top view
+python scripts/isim/build_twin_usd.py --config configs/blue_wall.json --robots --render outputs/blue_wall_top.png
+# physics: run_fleet with the Warthog articulation and the Starling rotor model (plan with plan_fleet.py as in 4c)
+python scripts/plan_fleet.py --config configs/blue_wall.json --out plans/blue_wall/bw \
+    --robot ugv1 117 130 130 140 --robot uav1 80 80 140 150
+python scripts/isim/run_fleet.py --plan plans/blue_wall/bw/plan.json --headless --max-seconds 200 --record-all
+# kinematic replay of planner missions
+python scripts/isim/replay_trajectories.py tests/data/blue_wall_demo --align tests/data/blue_wall_demo_align.json \
+    --top north --stills 0 30 60 --headless
+```
+
+- Shared code: route following, quadrotor controller / rotor model, recording, alignment and drawings are the Isaac Gym scripts'
+  (`umass_lidar/fleet_run.py`, `traj_replay.py`, `rig.py`); only the simulator calls differ (`umass_lidar/isim/`).
+- The twin renders unlit (baked texture colours, as in Isaac Gym); robots are lit by a dome. Depth is the RTX
+  `distance_to_image_plane`, saved like the Isaac Gym backend (uint16 mm, 0 = out of range).
+- Checked on blue_wall against Isaac Gym:
+  - replay: robot / camera poses agree to 1e-5 m, stills to 1–9 / 255 mean pixel difference;
+  - run_fleet: the same files with the same `intrinsics.json`; ego depth vs a ray cast of the twin is 0.7–1.3 cm median
+    (Isaac Gym 3–6 cm, it draws the collision trimesh and lifts the visual tiles 1.5 cm);
+  - physics: the Starling flies the same path (2.4 cm); the Warthog follows the same path (0.11 m) but turns slower, because
+    skid-steer wheels scrub harder in PhysX 5 (69 s in Isaac Gym, 85 s in Isaac Sim on the bw route).
+- No follow camera / keyboard control in the Isaac Sim window yet (use the Isaac Gym scripts for teleoperation).
+
 ## 5. Compare texture using Blender
 
 ```bash
@@ -231,6 +264,20 @@ conda env config vars set LD_LIBRARY_PATH=$CONDA_PREFIX/lib && conda activate um
 - After the `config vars` line, `conda activate umasstwin` is all a new shell needs; no `export LD_LIBRARY_PATH` any more.
 - Needs Linux and an NVIDIA GPU. Blender (`scripts/blender_twin.py`) is a separate install and runs with its own Python.
 
+The Isaac Sim backend (`scripts/isim/`) needs a second env, `umasstwin-isim` (Python 3.11, Isaac Sim 5.1 from pip),
+described by [environment-isaacsim.yml](environment-isaacsim.yml):
+
+```bash
+conda env create -f environment-isaacsim.yml
+conda activate umasstwin-isim
+conda env config vars set LD_LIBRARY_PATH=$CONDA_PREFIX/lib && conda activate umasstwin-isim
+python -c "from isaacsim import SimulationApp; SimulationApp({'headless': True}).close()"   # accept the EULA once (Yes)
+```
+
+- `LD_LIBRARY_PATH`: Isaac Sim's libraries need the env's newer libstdc++ (CXXABI_1.3.15); without it Kit logs ~140 errors.
+- numpy stays at 1.26: Replicator (the camera annotators) fails with numpy 2 (`Unable to write from unknown dtype`).
+- About 17 GB. Both envs share the repo, assets and outputs; only the entry scripts differ (`scripts/` vs `scripts/isim/`).
+
 **Checked in `umasstwin`** on a 120 m test site: `select_region.py` → `build_twin_site.py` (ortho ground) → `build_collision.py`
 (mesh and voxel) → `prepare_robots.py` (with `--starling`) → `run_fleet.py` (headless, Warthog + Starling, both reached their goals).
 **Not re-run there**: `build_twin.py` / `build_twin_aerial.py` (the RESEPI and Metashape pipelines) and `eval_vo.py`, which
@@ -261,6 +308,7 @@ scripts/
   edit_drivable.py          speckle filter + hand-drawn allow / block polygons over the automatic drivable area
   run_teleop.py             keyboard teleoperation of one UGV or one UAV (Isaac Gym)
   run_fleet.py              main experiment: N UGVs + M UAVs, waypoint picking on the map, live trajectories (Isaac Gym)
+  isim/                     Isaac Sim versions: run_fleet.py, replay_trajectories.py, build_twin_usd.py (twin / robots -> USD)
   render_replay.py          re-render a run_fleet run from the coloured point cloud (Potree-like splats + EDL) for presentation
   run_nav.py                UGV waypoint navigation + three-view recording (Isaac Gym)
   run_uav.py                UAV (Starling / quad) waypoint flight + RGB-D recording (Isaac Gym)
@@ -284,10 +332,26 @@ umass_lidar/
   waypoint_ui.py            waypoint picking window on the top-view map (used by run_fleet.py)
   map_view.py               mouse-wheel zoom / drag pan / full-resolution crop for the top-view map windows
   splat_render.py           headless OpenGL (EGL) point-splat renderer with eye-dome lighting, ground tiles and URDF robot meshes
-  uav.py                    quadrotor URDF, rotor dynamics, geometric controller, 3D flight path
-  sim.py, sim_assets.py     Isaac Gym helpers (twin loading, lighting, robot, camera)
+  uav.py                    quadrotor URDF, rotor model (RotorModel), geometric controller, 3D flight path
+  scene.py                  twin collision meshes (ground + structures, drivable-area corrections), any simulator
+  rig.py                    quaternions, camera framing / intrinsics / optical pose, chase camera, skid-steer drive, any simulator
+  traj_replay.py            external planner missions: alignment, tracks, robot poses, chase view, top-view drawing
+  fleet_run.py              run_fleet experiment without the simulator calls (both backends' run_fleet.py are adapters)
+  isim/                     Isaac Sim backend: app start, twin / robot USD conversion, stage + cameras, physics robots
+  sim.py                    Isaac Gym backend only (sim, twin actor, robots, cameras, viewer)
+  sim_assets.py             twin / robot config lookup shared by both envs
   viz.py, mesh.py, io.py    map drawing, 2.5D mesh, I/O for the auxiliary tools
+tests/test_core_imports.py  the simulator-free core imports and works in the Isaac Gym env (py3.8) and the Isaac Sim env (py3.11)
 assets/twin/<name>/         ground.glb (collision) + <variant>/ tile GLB / PNG / twin_visual.urdf (generated, not in git)
 data/<name>/                cache: tiles, voxel, depth map, camera.json (not in git)
 outputs/                    calib / vo / nav results (not in git)
+```
+
+Simulator backends: everything outside `sim.py`, `umass_lidar/isim/` and the entry scripts' sim loops is simulator free
+(no `isaacgym`, `isaacsim`, `torch` import) and must keep working on Python 3.8 + numpy 1.23 and Python 3.11 + numpy 2.x,
+so both backends share it. Check after changing it:
+
+```bash
+conda activate umasstwin && python tests/test_core_imports.py
+conda activate umasstwin-isim && python tests/test_core_imports.py
 ```

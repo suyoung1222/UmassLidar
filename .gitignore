@@ -11,6 +11,7 @@ assets/robots/husky/
 assets/robots/limo/
 assets/robots/robots.json
 assets/robots/quad/
+assets/robots/usd/
 
 # large data / generated binaries: never commit, share separately (e.g. outputs/share/*.tar.gz)
 *.las
@@ -33,3 +34,6 @@ assets/robots/starling/
 
 # project page media (GitHub Pages) is allowed
 !docs/static/videos/*.mp4
+
+# small fixtures for tests / README examples
+!tests/data/

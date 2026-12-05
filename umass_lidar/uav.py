@@ -19,6 +19,8 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 
+from .rig import quat_to_R  # noqa: F401 (re-exported, used by the scripts as U.quat_to_R)
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # ~1 kg X-quad with a D455 under the nose (250-450 class); thrust/weight ~2.4
@@ -122,13 +124,6 @@ def write_quad_urdf(path=None, p=STARLING):
     return path
 
 
-def quat_to_R(q):
-    x, y, z, w = q
-    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
-
-
 def mixer(p=STARLING):
     """A with [T, tau_x, tau_y, tau_z] = A @ f.  Rotors (x, y): FL, RL, RR, FR; FL/RR spin CCW."""
     xy = rotor_xy(p)
@@ -182,8 +177,25 @@ class QuadController:
         return self._motors(T, tau)
 
 
+class RotorModel:
+    """Four first-order motors + linear body drag -> total force and torque on the body, both in the world frame.
+    The simulator only has to apply (F, tau) to the rigid body every physics step (any backend)."""
+
+    def __init__(self, p, dt):
+        self.p, self.dt, self.A = p, dt, mixer(p)
+        self.f = np.zeros(4)          # actual rotor thrusts (after motor lag)
+
+    def step(self, f_cmd, R, vel):
+        """f_cmd: commanded rotor thrusts [N]; R: body-to-world rotation; vel: world velocity -> (F, tau) world."""
+        a = self.dt / (self.p["tau_motor"] + self.dt)
+        self.f += a * (np.clip(f_cmd, 0, self.p["f_max"]) - self.f)
+        T, tx, ty, tz = self.A @ self.f
+        drag_b = -np.asarray(self.p["drag"]) * (R.T @ vel)
+        return R @ (np.array([0, 0, T]) + drag_b), R @ np.array([tx, ty, tz])
+
+
 class Quadrotor:
-    """Isaac Gym actor + rotor dynamics. Call apply_motors() before every gym.simulate()."""
+    """Isaac Gym actor + rotor dynamics (RotorModel). Call apply_motors() before every gym.simulate()."""
 
     def __init__(self, gym, sim, env, xyz, yaw, dt, p=STARLING, actor_name=None, collision_filter=1):
         from isaacgym import gymapi
@@ -203,8 +215,13 @@ class Quadrotor:
         self.mass = sum(b.mass for b in gym.get_actor_rigid_body_properties(env, self.actor))
         self.body = gym.find_actor_rigid_body_handle(env, self.actor, "base_link")
         self.base = gym.find_actor_rigid_body_index(env, self.actor, "base_link", gymapi.DOMAIN_ACTOR)
-        self.A = mixer(p)
-        self.f = np.zeros(4)          # actual rotor thrusts (after motor lag)
+        self.body_env = gym.find_actor_rigid_body_index(env, self.actor, "base_link", gymapi.DOMAIN_ENV)
+        self.rotors = RotorModel(p, dt)
+
+    @property
+    def f(self):
+        """Actual rotor thrusts [N] (after motor lag)."""
+        return self.rotors.f
 
     def state(self):
         st = self.gym.get_actor_rigid_body_states(self.env, self.actor, self.gymapi.STATE_ALL)
@@ -217,16 +234,15 @@ class Quadrotor:
                     vel=np.array([lv["x"], lv["y"], lv["z"]], dtype=np.float64), w_body=R.T @ w,
                     yaw=float(np.arctan2(R[1, 0], R[0, 0])))
 
+    def contact_force(self):
+        """|net contact force| on the body [N] (last step)."""
+        fc = self.gym.get_env_rigid_contact_forces(self.env)[self.body_env]
+        return float(np.linalg.norm([fc["x"], fc["y"], fc["z"]]))
+
     def apply_motors(self, f_cmd, state=None):
         gymapi = self.gymapi
-        a = self.dt / (self.p["tau_motor"] + self.dt)
-        self.f += a * (np.clip(f_cmd, 0, self.p["f_max"]) - self.f)
         s = state or self.state()
-        T, tx, ty, tz = self.A @ self.f
-        R, v = s["R"], s["vel"]
-        drag_b = -np.asarray(self.p["drag"]) * (R.T @ v)
-        F = R @ (np.array([0, 0, T]) + drag_b)
-        tau = R @ np.array([tx, ty, tz])
+        F, tau = self.rotors.step(f_cmd, s["R"], s["vel"])
         self.gym.apply_body_forces(self.env, self.body, gymapi.Vec3(*F), gymapi.Vec3(*tau), gymapi.ENV_SPACE)
 
 
