@@ -53,6 +53,10 @@ def run(a, mission, world, align, colors, out):
 
     paths = TU.ensure_twin_usd(world["twin"], world["meta"], None)        # visual only: posed, never simulated
     W = ST.open_twin(paths)
+    if a.gs:
+        keep = {"none": False, "ground": "ground", "all": True}[a.gs_twin]
+        n = ST.add_gaussians(W, a.gs, keep_twin=keep, offset=a.gs_offset)
+        print(f"[replay] Gaussian splatting visual layer: {a.gs} ({n} volume)", flush=True)
     robots = []
     for name, r in mission["robots"].items():
         p = ST.PosedRobot(W, usd[r["type"]], name, r["type"])

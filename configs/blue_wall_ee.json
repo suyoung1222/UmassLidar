@@ -1,0 +1,17 @@
+{
+  "name": "blue_wall_ee",
+  "source": "las",
+  "las": "/home/suyoung/Documents/Git/UmassLidar/data/sites/blue_wall_ee.las",
+  "bbox_utm": [
+    703419.64,
+    4696094.38,
+    703663.64,
+    4696364.38
+  ],
+  "crs": "UTM 18N as in the source LAS",
+  "origin": [
+    703419.64,
+    4696094.38,
+    51.54600000000008
+  ]
+}

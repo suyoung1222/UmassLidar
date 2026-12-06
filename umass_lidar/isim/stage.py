@@ -84,6 +84,44 @@ def open_twin(paths, physics=False, dt=1 / 240):
     return World(st, phys)
 
 
+def add_gaussians(world, usdz, keep_twin=False, path="/World/GS", offset=None):
+    """Gaussian splatting (3DGRUT NuRec USDZ, scripts/train_gs.py) as the visual layer of an open twin stage.
+
+    The splats are in the twin's local frame (scripts/export_gs_*.py), so the twin's collision stays exactly under
+    them; its visual tiles are hidden (keep_twin=False) except the sky, all kept (True), or only the ground tiles kept
+    ("ground": hybrid twin, terrain from the ortho-textured ground mesh, everything above it from the splats; use a
+    USDZ without the ground splats, scripts/gs_strip_ground.py). offset: translation (m) of the splats into this twin's
+    frame when they were trained in another one. The NuRec export puts a "normalizing" transform on the Volume that
+    assumes the cameras' mean down vector is world down (wrong for the aerial photos), so the Volume transform is
+    replaced by identity here, on this stage only (the USDZ is not modified). Returns the number of NuRec volumes."""
+    from pathlib import Path
+
+    import carb
+    st = world.stage
+    prim = st.DefinePrim(path, "Xform")
+    prim.GetReferences().AddReference(str(Path(usdz).resolve()))
+    if offset is not None:
+        _set_xform(prim, np.asarray(offset, float), np.eye(3))
+    vols = [p for p in Usd.PrimRange(prim) if p.GetTypeName() == "Volume"]
+    for v in vols:
+        for op in UsdGeom.Xformable(v).GetOrderedXformOps():
+            if op.GetOpType() == UsdGeom.XformOp.TypeTransform:
+                op.Set(Gf.Matrix4d(1.0))
+    if keep_twin is not True:
+        vis = st.GetPrimAtPath("/World/Twin/Visual")
+        for child in (vis.GetChildren() if vis else []):
+            n = child.GetName()
+            if n != "sky" and not (keep_twin == "ground" and n.startswith("g_")):
+                UsdGeom.Imageable(child).MakeInvisible()
+    s = carb.settings.get_settings()
+    # NuRec composites its radiance after tone mapping (the exported layer asks for these): the splat colours stay
+    # the photos' colours under the twin's linear tonemap
+    s.set("/rtx/post/registeredCompositing/invertToneMap", True)
+    s.set("/rtx/post/registeredCompositing/invertColorCorrection", True)
+    s.set("/rtx/matteObject/visibility/secondaryRays", True)
+    return len(vols)
+
+
 def _render_settings():
     """Plain, repeatable images: no motion blur / DLSS frame generation / auto exposure drift."""
     import carb

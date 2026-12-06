@@ -6,6 +6,8 @@ and rendered with RTX from the twin's USD (scripts/isim/build_twin_usd.py builds
     conda activate umasstwin-isim
     python scripts/isim/run_fleet.py --plan plans/blue_wall/route_a/plan.json --headless --record-all
     python scripts/isim/run_fleet.py --config configs/blue_wall.json --ugv 1 --uav 1      # waypoint window first
+    python scripts/isim/run_fleet.py --plan plans/blue_wall/bw/plan.json --headless --record-all \
+        --gs data/gs/runs/bw_aerial_f4/<run>/export_last_nurec.usdz                       # Gaussian splatting visuals
 
 Everything but the simulator calls is umass_lidar/fleet_run.py, shared with the Isaac Gym script: route following
 (pure pursuit / carrot), the quadrotor controller and rotor model, logging, recording and results. Viewer: without
@@ -71,6 +73,11 @@ class IsimBackend:
         self.ST, self.PH = ST, PH
         paths = TU.ensure_twin_usd(twin, meta, collision)
         self.W = ST.open_twin(paths, physics=True, dt=PHYSX_DT)
+        if self.a.gs:
+            keep = {"none": False, "ground": "ground", "all": True}[self.a.gs_twin]
+            n = ST.add_gaussians(self.W, self.a.gs, keep_twin=keep, offset=self.a.gs_offset)
+            print(f"[isim] Gaussian splatting visual layer: {self.a.gs} ({n} volume), collision: twin {collision}",
+                  flush=True)
         self.pw = PH.PhysicsWorld(self.W, self.dt)
 
     def ugv(self, name, model, xy, yaw, h, res, idx):
@@ -105,9 +112,20 @@ class IsimBackend:
         close_app()
 
 
+def _extra(ap):
+    ap.add_argument("--subframes", type=int, default=2, help="RTX subframes per rendered frame")
+    ap.add_argument("--gs", default=None, help="Gaussian splatting NuRec USDZ (scripts/train_gs.py) drawn instead of the "
+                    "twin's tiles; physics / collision stay the twin's (--collision). Known issue: the robot depth "
+                    "images come out empty (NuRec volumes do not write the depth annotator)")
+    ap.add_argument("--gs-twin", choices=("none", "ground", "all"), default="none",
+                    help="with --gs: twin tiles drawn too; 'ground' = hybrid (ortho ground mesh + splats above it, "
+                    "with a USDZ from scripts/gs_strip_ground.py)")
+    ap.add_argument("--gs-offset", type=float, nargs=3, default=None,
+                    help="with --gs: translation of the splats into this twin's frame (trained in another twin's)")
+
+
 def main():
-    a = FR.parse_args(__doc__, extra=lambda ap: ap.add_argument(
-        "--subframes", type=int, default=2, help="RTX subframes per rendered frame"))
+    a = FR.parse_args(__doc__, extra=_extra)
     FR.run(a, IsimBackend, script="scripts/isim/run_fleet.py")
 
 

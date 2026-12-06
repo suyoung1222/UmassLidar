@@ -89,6 +89,12 @@ def parse():
     ap.add_argument("--log-poses", action="store_true",
                     help="write poses_rendered.csv (robot base poses and camera T_wc of every rendered frame)")
     ap.add_argument("--subframes", type=int, default=2, help="Isaac Sim only: RTX subframes per rendered frame")
+    ap.add_argument("--gs", default=None, help="Isaac Sim only: Gaussian splatting NuRec USDZ drawn instead of the "
+                    "twin's tiles (scripts/train_gs.py)")
+    ap.add_argument("--gs-twin", choices=("none", "ground", "all"), default="none",
+                    help="Isaac Sim only, with --gs: twin tiles drawn too ('ground' = hybrid ground mesh + splats)")
+    ap.add_argument("--gs-offset", type=float, nargs=3, default=None,
+                    help="Isaac Sim only, with --gs: translation of the splats into this twin's frame")
     ap.add_argument("--out", default=None)
     return ap.parse_args()
 
@@ -204,6 +210,8 @@ class Posed:
 
 
 def run(a, mission, world, align, colors, out):
+    if a.gs:
+        sys.exit("--gs needs the Isaac Sim backend: python scripts/isim/replay_trajectories.py ...")
     from isaacgym import gymapi  # noqa: F401  (before anything that pulls in torch)
     import cv2
     from umass_lidar import sim as S
