@@ -7,7 +7,7 @@ and rendered with RTX from the twin's USD (scripts/isim/build_twin_usd.py builds
     python scripts/isim/run_fleet.py --plan plans/blue_wall/route_a/plan.json --headless --record-all
     python scripts/isim/run_fleet.py --config configs/blue_wall.json --ugv 1 --uav 1      # waypoint window first
     python scripts/isim/run_fleet.py --plan plans/blue_wall/bw/plan.json --headless --record-all \
-        --gs data/gs/runs/bw_aerial_f4/<run>/export_last_nurec.usdz                       # Gaussian splatting visuals
+        --gs data/gs/runs/bw_geo_below/<run>/export_last_nurec.usdz                       # Gaussian splatting visuals
 
 Everything but the simulator calls is umass_lidar/fleet_run.py, shared with the Isaac Gym script: route following
 (pure pursuit / carrot), the quadrotor controller and rotor model, logging, recording and results. Viewer: without

@@ -9,6 +9,8 @@ handheld LiDAR), and runs UGV / UAV navigation experiments and driving-data coll
 - **Main pipeline** (Quick guideline): crop a site from the EE2023 campus point cloud (`Airborne.las`) → digital twin with ortho ground
   → UGV / UAV fleet navigation, teleoperation and planner replay in Isaac Gym or Isaac Sim.
 - **Handheld LiDAR twin**: a twin from a walked RESEPI session (LiDAR + photos + INS): [handheld_twin.md](handheld_twin.md).
+- **Gaussian splatting twin**: photoreal splats from the EE2023 aerial photos on top of a twin, for Isaac Sim:
+  [gaussian_splatting.md](gaussian_splatting.md).
 
 # Datasets
 Downloads, file layouts and how each dataset was made: [dataset.md](dataset.md).
@@ -215,72 +217,41 @@ python scripts/isim/replay_trajectories.py tests/data/blue_wall_demo --align tes
   - physics: the Starling flies the same path (2.4 cm); the Warthog follows the same path (0.11 m) but turns slower, because
     skid-steer wheels scrub harder in PhysX 5 (69 s in Isaac Gym, 85 s in Isaac Sim on the bw route).
 - No follow camera / keyboard control in the Isaac Sim window yet (use the Isaac Gym scripts for teleoperation).
-
-## 4g. Gaussian splatting from the EE2023 aerial photos (3DGRUT)
-
-A photoreal Gaussian splatting twin of a site, trained with NVIDIA [3DGRUT](https://github.com/nv-tlabs/3dgrut)
-(3DGUT renderer, MCMC densification) and exported as a NuRec USDZ for Isaac Sim. No SfM is run: the photos keep the
-Metashape poses and lens calibration (GCP-adjusted), and the splats are in the twin's local frame.
-Design, the ground-level fog problem, the geometric losses (`--geo`) and the plan: [gaussian_splatting.md](gaussian_splatting.md).
-
-```bash
-bash scripts/setup_3dgrut.sh       # once: third_party/3dgrut/.venv (pinned commit, CUDA 11.8, ~10 min)
-# photos that see the site + Metashape poses + depth-map points -> COLMAP format (env with OpenEXR: umasslidar)
-conda activate umasslidar
-python scripts/export_gs_aerial.py --config configs/blue_wall.json --out data/gs/blue_wall_aerial
-# train + NuRec export + hold-out evaluation (any env; 3DGRUT runs in its own venv). ~40 min on an RTX 4090
-python scripts/train_gs.py data/gs/blue_wall_aerial --name bw_aerial_f4
-python scripts/train_gs.py data/gs/blue_wall_aerial --name bw_ppisp -- post_processing.method=ppisp   # extra 3DGRUT overrides
-# geometric priors against ground-level fog (gaussian_splatting.md): MVS depth + confidence per photo, bare-earth DEM
-python scripts/export_gs_aerial.py --config configs/blue_wall.json --out data/gs/blue_wall_aerial --priors --dem-offset 0.11
-python scripts/train_gs.py data/gs/blue_wall_aerial --name bw_geo --geo          # DEM hinge; -- +geo.depth=1.0 +geo.opaque=0.05 adds MVS terms
-```
-
-- `export_gs_aerial.py` (defaults: Set2 chunk 15 = Region24, which covers blue_wall):
-  - picks the photos with ≥ `--min-cover` 15 % of the image on the site;
-  - back-projects the Metashape depth maps around the site (+`--margin` 40 m) and estimates the constant shift
-    aerial → twin frame against `data/<site>/points_sub20.npz`;
-  - writes one FULL_OPENCV camera (Metashape k1–k3, p1/p2 swapped to OpenCV), `images_2/`, `images_4/` and
-    `check_projection.jpg` (points drawn into 3 photos: building outlines must coincide).
-- `train_gs.py` holds out every 8th photo; the result goes to `data/gs/runs/<name>/<dataset>-<time>/`
-  (`ckpt_last.pt`, `export_last_nurec.usdz`, `metrics.json`, `ours_30000/renders/`).
-- blue_wall baseline (2026-12-05, `data/gs/runs/bw_aerial_f4/`): 188 photos at 1368×912, 3 M Gaussians;
-  hold-out PSNR 23.9 / SSIM 0.80 / LPIPS 0.27. Sharp inside the site and from the photo altitude (~150 m); at 40 m
-  façades smear, at 2 m (UGV) the ground and walls melt: aerial photos alone do not support ground views.
-- **RTK region** (Region08_09_10_15_16, Mavic 3E, 1,386 nadir photos, RTK fixed ~1 cm; no Metashape project):
-  the positions are ground truth but the orientations are only nominal gimbal angles, so `export_gs_rtk.py` runs one
-  SfM (pycolmap, SIFT on CPU, spatial matching, incremental mapping with the RTK positions as priors and the DJI factory
-  lens fixed, then a global BA for focal / principal point) and shifts the result into the site's LAS frame:
+- **Shareable demo bundle** (`export_demo_bundle.py`, 3DGRUT venv for `pxr`): one folder / zip that a stock Isaac Sim
+  5.x opens without this repo. `scene.usda` holds the twin (textures localized), the splats (Volume transform reset,
+  structure tiles hidden), Warthog (visual only) + a plain quadrotor (the Starling meshes are not redistributable),
+  the mission as time samples (Play replays it at `--speed`), cameras and the render settings.
+  education (2026-12-07): `data/demo/umass_education_demo.zip`, 1.5 GB.
 
   ```bash
-  conda activate umasstwin
-  python scripts/select_region.py --name north_village --bbox 702660 4697340 702990 4697670     # LAS crop (+40 m)
-  python scripts/export_gs_rtk.py --name north_village --bbox 702700 4697380 702950 4697630 \
-      --las data/sites/north_village.las --out data/gs/north_village_rtk
-  python scripts/train_gs.py data/gs/north_village_rtk --name nv_rtk_f4
+  third_party/3dgrut/.venv/bin/python scripts/isim/export_demo_bundle.py --twin education \
+      --gs data/gs/runs/edu_geo_n5k/<run>/export_hybrid_nurec.usdz \
+      --tracks outputs/replay/education_gs_hybrid_x30/tracks_local.csv \
+      --plan data/trajectories/UAV_UGV_trajectories/education_15tasks_9601001_plan.json --name umass_education_demo --zip
   ```
 
-  North Village (2026-12-05): 117/117 photos registered, 1.19 px reprojection; SfM camera centres vs RTK RMSE
-  14 cm horizontal / 9 cm vertical. RTK → Airborne.las shift (−0.24, −0.19, +27.87) m: the XMP AbsoluteAltitude is
-  ellipsoidal, the EE2023 photogrammetry heights are about orthometric (geoid −28.6 m here). CPU SIFT holds one
-  20 MP photo per thread (`--threads 6`; 32 threads ran out of RAM).
-- **In the simulator**: `scripts/isim/run_fleet.py` and `scripts/isim/replay_trajectories.py` take `--gs <usdz>`: the
-  splats replace the twin's tiles (sky kept), physics and collision stay on the twin mesh / voxels
-  (`stage.add_gaussians`, which also sets the Volume transform to identity on the stage). `--gs-twin ground` keeps the
-  twin's ortho ground tiles (hybrid: use a USDZ without the ground splats from `scripts/gs_strip_ground.py`),
-  `--gs-offset DX DY DZ` places splats trained in another twin's frame (gaussian_splatting.md, hybrid ground). blue_wall demo
-  (`plans/blue_wall/gs_demo`, UAV at 25 m AGL): both robots REACHED with PhysX; 84 s simulated in 546 s with 5 cameras
-  (about 4× the mesh-only render time). The top view looks like the photos, the UGV views are blurred (aerial-only
-  splats), and the robot depth images are empty (NuRec volumes do not write the depth annotator).
-- Known issues (not fixed yet):
-  - **NuRec volume transform**: the export adds a "normalizing" transform built on the assumption that the
-    cameras' mean down vector is world down, which is wrong for the −65° oblique photos, so the USDZ opens misplaced.
-    With the Volume's `xformOp:transform` set to identity the splats sit exactly in the twin frame and match the hold-out
-    photos in Isaac Sim. (The NuRec path ignores the export script's `--no-transform`; the training override
-    `export_usd.apply_normalizing_transform=false` controls it.)
-  - ~10 % of the Gaussians drift > 1 km away (areas seen only at the edges of a few photos); 3,691 lie beyond the float16
-    range, which the NuRec export stores positions in (`overflow encountered in cast`).
-  - Region24 is the only processed chunk over blue_wall; other sites need their own Metashape chunk (`--chunk`, `--photos`).
+## 4g. Gaussian splatting twins (3DGRUT)
+
+Photoreal splats of a site, trained with NVIDIA 3DGRUT on the EE2023 aerial photos (Metashape poses, no SfM) in the
+twin's frame and rendered in Isaac Sim as a NuRec USDZ; physics and collision stay on the twin. Inputs, technique
+choices, build steps, per-site results (blue_wall, north_village, education, campus tiles) and design notes:
+**[gaussian_splatting.md](gaussian_splatting.md)**.
+
+```bash
+bash scripts/setup_3dgrut.sh                                   # once: third_party/3dgrut/.venv
+conda activate umasslidar                                      # OpenEXR for the Metashape depth maps
+python scripts/export_gs_aerial.py --config configs/education.json --out data/gs/education_aerial \
+    --chunk Set2/16 Set2/15 --voxel 0.5 --priors
+python scripts/train_gs.py data/gs/education_aerial --name edu_geo_n5k --geo --iters 90000 --max-gaussians 10000000 \
+    -- strategy.perturb.noise_lr=5000
+third_party/3dgrut/.venv/bin/python scripts/gs_strip_ground.py data/gs/runs/edu_geo_n5k/<run>/ckpt_last.pt \
+    --crop configs/education.json --twin education --out data/gs/runs/edu_geo_n5k/<run>/export_hybrid_nurec.usdz
+conda activate umasstwin-isim
+python scripts/isim/replay_trajectories.py <mission> --headless --record --record-chase --speed 30 \
+    --gs data/gs/runs/edu_geo_n5k/<run>/export_hybrid_nurec.usdz --gs-twin ground
+```
+
+Sites larger than ~20 ha are trained in tiles and merged (`scripts/gs_tiles.py`, campus).
 
 ## 5. Compare texture using Blender
 
@@ -375,6 +346,7 @@ scripts/
   run_teleop.py             keyboard teleoperation of one UGV or one UAV (Isaac Gym)
   run_fleet.py              main experiment: N UGVs + M UAVs, waypoint picking on the map, live trajectories (Isaac Gym)
   isim/                     Isaac Sim versions: run_fleet.py, replay_trajectories.py, build_twin_usd.py (twin / robots -> USD)
+                            export_demo_bundle.py (self-contained scene.usda + assets zip for any Isaac Sim)
   render_replay.py          re-render a run_fleet run from the coloured point cloud (Potree-like splats + EDL) for presentation
   run_nav.py                UGV waypoint navigation + three-view recording (Isaac Gym)
   run_uav.py                UAV (Starling / quad) waypoint flight + RGB-D recording (Isaac Gym)
@@ -386,11 +358,12 @@ scripts/
   build_twin_site.py        cropped coloured point cloud LAS → digital twin (no photos or trajectory)
   build_twin_aerial.py      Metashape aerial photo project → digital twin (EE2023, configs/blue_wall_aerial.json)
   blender_twin.py           open a twin in Blender to tune texture / D455 (docs/blender_tuning.md)
-  export_gs_aerial.py       Metashape aerial photos + poses of a site -> COLMAP dataset for Gaussian splatting (4g)
-  export_gs_rtk.py          RTK photos (Mavic 3E) of a site -> SfM with RTK position priors -> COLMAP dataset (4g)
+  export_gs_aerial.py       Metashape aerial photos + poses of a site -> COLMAP dataset for Gaussian splatting (gaussian_splatting.md)
+  export_gs_rtk.py          RTK photos (Mavic 3E) of a site -> SfM with RTK position priors -> COLMAP dataset (gaussian_splatting.md)
   train_gs.py, setup_3dgrut.sh   3DGRUT training / NuRec export wrapper and its installer (third_party/3dgrut/.venv)
   gs_geo_train.py           3DGRUT trainer subclass with the geometric losses (train_gs.py --geo; gaussian_splatting.md)
-  gs_strip_ground.py        remove a checkpoint's ground splats -> NuRec USDZ for the hybrid twin (ortho ground + splats)
+  gs_strip_ground.py        crop a checkpoint to the site / remove its ground splats (hybrid twin) -> NuRec USDZ
+  gs_tiles.py               large sites: split into tiles, export + train each, merge the tile cores
   las_overview.py, crop_las.py   overview map of a whole LAS (Quick guideline 1); legacy fixed-size crop
 umass_lidar/
   resepi.py                 session loader, UTM conversion, LAS shift estimation, tile/voxel cache

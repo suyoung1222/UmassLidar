@@ -48,7 +48,8 @@ class Chunk:
     def __init__(self, cfg, verbose=True):
         self.cfg = cfg
         self.dir = Path(cfg["chunk_dir"]).expanduser()
-        self.photos_dir = Path(cfg["photos_dir"]).expanduser()
+        # photos_dir None: each photo's own path from the chunk's frame (merged chunks mix region folders)
+        self.photos_dir = Path(cfg["photos_dir"]).expanduser() if cfg.get("photos_dir") else None
         self.origin = np.array(cfg["origin"], float)
         self.shift = np.array(cfg.get("align_shift", [0, 0, 0]), float)
         d = zipfile.ZipFile(self.dir / "chunk.zip").read("doc.xml").decode()
@@ -84,6 +85,7 @@ class Chunk:
         U, _, Vt = np.linalg.svd(ax)
         self.R = U @ Vt                                   # world <- camera
         self.depth_index = None
+        self.paths = self._frame_paths() if self.photos_dir is None else None
         if verbose:
             print(f"[metashape] {self.dir.name}: {len(ids)} aligned cameras, scale {self.S:.3f} m/unit, "
                   f"sensors {list(self.sensors)}", flush=True)
@@ -93,7 +95,24 @@ class Chunk:
         E, N = utm_forward(lat, lon, 18)
         return np.stack([E, N, h], -1) + self.shift - self.origin
 
+    def _frame_paths(self):
+        """camera index -> photo path from <chunk>/0/frame.zip. The stored paths are relative to the project
+        (e.g. ../../../../../Aerial Images/Region23/DJI_0001.JPG); anything after 'Aerial Images/' is re-rooted
+        at the EE2023 folder that holds this project, other paths are resolved against the frame directory."""
+        x = zipfile.ZipFile(self.dir / "0/frame.zip").read("doc.xml").decode()
+        root = next((p for p in self.dir.parents if (p / "Aerial Images").is_dir()), None)
+        paths = {}
+        for m in re.finditer(r'<camera camera_id="(\d+)">\s*<photo path="([^"]*)"', x):
+            cid, p = int(m.group(1)), m.group(2).replace("\\", "/")
+            if cid not in self.index:
+                continue
+            i = p.find("Aerial Images/")
+            paths[self.index[cid]] = root / p[i:] if (i >= 0 and root is not None) else (self.dir / "0" / p).resolve()
+        return paths
+
     def photo_path(self, k):
+        if self.paths is not None:
+            return self.paths[k]
         return self.photos_dir / f"{self.labels[k]}.JPG"
 
     # ---- projection

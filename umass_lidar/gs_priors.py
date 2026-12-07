@@ -92,14 +92,13 @@ def depth_prior(chunk, k, factor, depth_k, cal_k, conf_k):
     return dist.astype(np.float16), conf
 
 
-def write_depth_priors(chunk, names, out, factor, n_nbr=8, rel_tol=0.01, verbose=True):
-    """priors_<factor>/<name>.npz for every photo name of the dataset (chunk labels + .JPG)."""
+def write_depth_priors(chunk, ks, names, out, factor, n_nbr=8, rel_tol=0.01, verbose=True):
+    """priors_<factor>/<stem of name>.npz for the chunk's cameras ks, named as the dataset's images (names)."""
     d = Path(out) / f"priors_{factor}"
     d.mkdir(parents=True, exist_ok=True)
-    index = {f"{lab}.JPG": k for k, lab in enumerate(chunk.labels)}
     cache, stats = {}, []
-    for n, name in enumerate(names):
-        k = index[name]
+    for n, (k, name) in enumerate(zip(ks, names)):
+        k = int(k)
         if k not in cache:
             cache[k] = chunk.depth(int(k))
         dk, cal = cache[k]
